@@ -1801,13 +1801,23 @@ extension TerminalView {
         var placeholderImageCache: [UInt32: TTImage] = [:]
 
         #if os(macOS)
-        // Clear the invalidated region before painting. We fill only cells that carry
-        // an explicit background; default-background cells rely on transparent backing-
-        // store pixels showing the layer's background color. AppKit clears the backing
-        // store only on a full-view redraw, so a partial repaint (a restricted DECSTBM
-        // scroll region, line insert/delete) otherwise keeps stale glyphs/backgrounds.
-        // Clear to transparent — not fill — so a translucent background is preserved.
-        context.clear(dirtyRect)
+        // Always COPY an opaque fill over the dirty region. `clear()` punches
+        // real holes in the layer, so a terminal behind this window shows
+        // through empty Grok cells and even over Grok's own glyphs. Fill with
+        // alpha 1 regardless of `backgroundOpacity` — ShuttleTerm windows are
+        // opaque. `.copy` replaces leftover RGBA8Uint pixels instead of
+        // blending with them.
+        let paintsOpaqueBackground = true
+        context.saveGState()
+        context.setBlendMode(.copy)
+        context.setFillColor(cachedCGColor(effectiveNativeBackgroundColor.withAlphaComponent(1)))
+        context.fill(dirtyRect)
+        let bandTop = bounds.maxY - CGFloat(lastRow - displayBuffer.yDisp + 1) * cellHeight
+        let bandHeight = CGFloat(lastRow - firstRow + 1) * cellHeight
+        if bandHeight > 0 {
+            context.fill(CGRect(x: 0, y: bandTop, width: bounds.width, height: bandHeight))
+        }
+        context.restoreGState()
         #endif
 
         for row in firstRow...lastRow {
@@ -1856,6 +1866,19 @@ extension TerminalView {
                 context.saveGState()
                 context.scaleBy (x: 2, y: 1)
             }
+            #if os(macOS)
+            // Paint the whole row first. Empty TUI cells often have no run
+            // (default-bg spaces next to Grok's thinking line / composer),
+            // and a partial dirtyRect cannot cover them. Without this fill
+            // those cells keep leftover glyphs or show the window behind.
+            if paintsOpaqueBackground, renderMode == .single {
+                context.saveGState()
+                context.setBlendMode(.copy)
+                context.setFillColor(cachedCGColor(effectiveNativeBackgroundColor.withAlphaComponent(1)))
+                context.fill(CGRect(x: 0, y: lineOrigin.y, width: bounds.width, height: cellDimension.height))
+                context.restoreGState()
+            }
+            #endif
             #if false
             // This optimization is useful, but only if we can get proper exposed regions
             // and while it works most of the time with the BigSur change, there is still
@@ -1967,11 +1990,24 @@ extension TerminalView {
                     }
                     processedGlyphs += runGlyphsCount
 
-                    // Runs carrying the default background are not filled: the
-                    // view's layer background already paints that color, and
-                    // filling it again would double-composite when the
-                    // background is translucent (backgroundOpacity < 1)
-                    if let backgroundColor = preparedRun.backgroundColor, backgroundColor != effectiveNativeBackgroundColor {
+                    // Translucent terminals skip the default background so the
+                    // layer can composite (backgroundOpacity < 1). Opaque
+                    // terminals must fill those cells: space glyphs have no
+                    // ink, and the layer background does not overwrite
+                    // RGBA8Uint contents, so Grok's empty thinking/composer
+                    // cells would keep leftover text.
+                    #if os(macOS)
+                    let runBackground = preparedRun.backgroundColor
+                        ?? (paintsOpaqueBackground ? effectiveNativeBackgroundColor : nil)
+                    let shouldFillBackground = runBackground != nil
+                        && (paintsOpaqueBackground
+                            || runBackground != effectiveNativeBackgroundColor)
+                    #else
+                    let runBackground = preparedRun.backgroundColor
+                    let shouldFillBackground = runBackground != nil
+                        && runBackground != effectiveNativeBackgroundColor
+                    #endif
+                    if shouldFillBackground, let backgroundColor = runBackground {
                         let columnSpan = max(0, endColumn - startColumn)
                         if columnSpan > 0 {
                             var rect = CGRect(
@@ -2336,8 +2372,6 @@ extension TerminalView {
 
         #if os(macOS)
         let displayBuffer = terminal.displayBuffer
-        var redrawStart = rowStart
-        var redrawEnd = rowEnd
         var absoluteDependencyRange: ClosedRange<Int>?
         if !displayBuffer.lines.isEmpty,
            rowStart >= 0, rowEnd >= rowStart, rowEnd < terminal.rows {
@@ -2345,52 +2379,16 @@ extension TerminalView {
             let absoluteStart = max(0, min(displayBuffer.yDisp + rowStart, maxRow))
             let absoluteEnd = max(absoluteStart,
                                   min(displayBuffer.yDisp + rowEnd, maxRow))
-            let dependencies = TerminalBidi.renderingDependencyRange(
+            absoluteDependencyRange = TerminalBidi.renderingDependencyRange(
                 rows: absoluteStart...absoluteEnd,
                 buffer: displayBuffer,
                 maximumRows: terminal.options.maximumBidiParagraphRows)
-            absoluteDependencyRange = dependencies
-            redrawStart = max(0, dependencies.lowerBound - displayBuffer.yDisp)
-            redrawEnd = min(terminal.rows - 1,
-                            dependencies.upperBound - displayBuffer.yDisp)
         }
-        let baseLine = frame.height
-        var region: CGRect
-        // `rowStart`/`rowEnd` come from the terminal's update range, which is recorded
-        // in `buffer.y` space (relative to `yBase`, the live screen). The rect below
-        // maps them to the screen as if row `y` were screen row `y`, but
-        // drawTerminalContents maps screen rects back to buffer rows via `yDisp`.
-        // Those two agree only while the viewport is pinned to the bottom. Once the
-        // user scrolls back by `k` rows, the cells that changed are drawn at screen
-        // row `y + k` while the invalidation still covers screen row `y`, so the rows
-        // that actually changed are never repainted and keep stale pixels until
-        // something forces a full redraw. Invalidate everything in that case; the
-        // draw still only repaints rows intersecting the dirty rect and reads each
-        // from its correct `yDisp`-relative buffer line.
-        if displayBuffer.yDisp != displayBuffer.yBase {
-            region = CGRect (x: 0, y: 0, width: frame.width, height: frame.height)
-        } else {
-            region = CGRect (x: 0,
-                             y: baseLine - (cellDimension.height + CGFloat(redrawEnd) * cellDimension.height),
-                             width: frame.width,
-                             height: CGFloat(redrawEnd-redrawStart + 1) * cellDimension.height)
-
-            // If we are the last line, we should also queue a refresh for the "remaining" bits at the
-            // end which can be redrawn by large unicode
-            if redrawEnd == terminal.rows - 1 {
-                let oh = region.height
-                let oy = region.origin.y
-                region = CGRect (x: 0, y: 0, width: frame.width, height: oh + oy)
-            } else {
-                // Region ends mid-screen (a restricted DECSTBM region): extend the
-                // invalidation down by one cell so the sub-cell remainder just below the
-                // band's bottom row (descenders / tall unicode) is cleared too. Previously
-                // only rowEnd == rows-1 got this, leaving a one-row ghost below the region.
-                let extra = cellDimension.height
-                let newY = max (0, region.origin.y - extra)
-                region = CGRect (x: 0, y: newY, width: frame.width, height: region.maxY - newY)
-            }
-        }
+        // Always invalidate the whole view. A row-band dirty rect is shrunk
+        // by AppKit around the glyphs that changed ("3 minutes thinking"),
+        // and empty cells next to them keep leftover pixels from this
+        // buffer or a window behind.
+        let region = CGRect (x: 0, y: 0, width: frame.width, height: frame.height)
 #if canImport(MetalKit)
         if metalView != nil {
             let buffer = displayBuffer

@@ -13,6 +13,10 @@ final class ShuttleAboutPanel: NSObject, NSWindowDelegate {
     private var clickMonitor: Any?
     private var ignoreResignUntil: Date?
 
+    func owns(_ candidate: NSWindow) -> Bool {
+        candidate === window
+    }
+
     @objc func show() {
         if window == nil {
             buildWindow()
@@ -169,7 +173,13 @@ final class ShuttleAboutPanel: NSObject, NSWindowDelegate {
     }
 
     private func versionLine() -> String {
-        "Version 1.0.0"
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = info?["CFBundleVersion"] as? String ?? short
+        if build != short {
+            return "Version \(short) (\(build))"
+        }
+        return "Version \(short)"
     }
 
     private static let storyText = """

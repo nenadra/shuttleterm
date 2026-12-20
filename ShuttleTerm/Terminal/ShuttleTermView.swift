@@ -13,6 +13,16 @@ final class ShuttleTermView: LocalProcessTerminalView {
     private var chromeDragActive = false
     private var lastCtrlCUptime: TimeInterval = 0
 
+    override var isOpaque: Bool { true }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func setNeedsDisplay(_ invalidRect: NSRect) {
+        super.setNeedsDisplay(bounds)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     func setChromeDragActive(_ active: Bool) {
         chromeDragActive = active
         if active {
@@ -39,7 +49,12 @@ final class ShuttleTermView: LocalProcessTerminalView {
             return
         }
         chromeDragActive = false
-        let appWantsMouse = allowMouseReporting && getTerminal().mouseMode != .off
+        if shouldAcceptMouse() {
+            restoreApplicationMouseIfNeeded()
+        }
+        window?.makeFirstResponder(self)
+        let appWantsMouse = allowMouseReporting && process.running && shouldAcceptMouse()
+            && (getTerminal().mouseMode != .off || getTerminal().isCurrentBufferAlternate)
         if event.clickCount >= 3, !appWantsMouse {
             selectLine(at: event)
             return
@@ -52,6 +67,9 @@ final class ShuttleTermView: LocalProcessTerminalView {
             selection.active = false
             return
         }
+        if shouldAcceptMouse() {
+            restoreApplicationMouseIfNeeded()
+        }
         super.mouseDragged(with: event)
     }
 
@@ -60,11 +78,15 @@ final class ShuttleTermView: LocalProcessTerminalView {
             chromeDragActive = false
             return
         }
+        if shouldAcceptMouse() {
+            restoreApplicationMouseIfNeeded()
+        }
         super.mouseUp(with: event)
         if event.clickCount != 1 || event.modifierFlags.contains(.shift) {
             return
         }
-        if allowMouseReporting, getTerminal().mouseMode != .off {
+        if allowMouseReporting, process.running, shouldAcceptMouse(),
+           getTerminal().mouseMode != .off || getTerminal().isCurrentBufferAlternate {
             return
         }
         let hit = calculateMouseHit(with: event).grid
@@ -77,6 +99,11 @@ final class ShuttleTermView: LocalProcessTerminalView {
         if chromeDragActive || shouldCaptureTitlebar(event) {
             return
         }
+        if !process.running {
+            return
+        }
+        guard shouldAcceptMouse() else { return }
+        restoreApplicationMouseIfNeeded()
         super.mouseMoved(with: event)
     }
 
@@ -87,14 +114,127 @@ final class ShuttleTermView: LocalProcessTerminalView {
         super.mouseEntered(with: event)
     }
 
+    override func scrollWheel(with event: NSEvent) {
+        // Always deliver. A containsPointer miss used to drop the wheel.
+        // Agent TUIs (local Grok especially) need SGR 64/65. ⌘R off used to
+        // send cursor keys into the composer and break the TUI; X10 leftover
+        // from a local 1006 reset made Grok ignore the wheel. SSH keeps SGR.
+        let agent = process.running
+            && getTerminal().isCurrentBufferAlternate
+            && (window?.delegate as? ShuttleTerminalSession)?.isAgentTUI == true
+        if agent {
+            getTerminal().restoreSgrMouseTrackingIfNeeded()
+            let saved = allowMouseReporting
+            allowMouseReporting = true
+            super.scrollWheel(with: event)
+            allowMouseReporting = saved
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+
+    /// Only the frontmost session under the pointer should restore tracking
+    /// or send mouse reports. Otherwise a Grok window with reporting on
+    /// keeps receiving motion after the pointer has moved into a sibling
+    /// that has reporting off.
+    private func shouldAcceptMouse() -> Bool {
+        guard process.running else { return false }
+        if let session = window?.delegate as? ShuttleTerminalSession {
+            return session.containsPointer(NSEvent.mouseLocation)
+        }
+        return isPointerInsideView()
+    }
+
+    /// Grok enables mouse tracking, then a local DECRST can clear `mouseMode`
+    /// while it is still on the alternate screen. Put tracking back so clicks
+    /// and wheel reach the app. Only agent TUIs — restoring on every alt
+    /// screen made a shell's wheel into SGR that zsh ignores.
+    private func restoreApplicationMouseIfNeeded() {
+        guard allowMouseReporting, process.running else { return }
+        guard (window?.delegate as? ShuttleTerminalSession)?.isAgentTUI == true else { return }
+        getTerminal().restoreSgrMouseTrackingIfNeeded()
+    }
+
+    override func bufferActivated(source: Terminal) {
+        super.bufferActivated(source: source)
+        // Paint now. A delayed setNeedsDisplay coalesces with Grok's first
+        // thinking-timer dirty rect, and the login-shell glyphs that were
+        // on this layer stay in empty TUI cells.
+        refreshOpaqueBacking(synchronously: true)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         hideNativeScroller()
+        makeLayerOpaque()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        // Inactive windows dump RGBA16Float contents. Paint immediately so
+        // Grok does not keep leftover shell pixels until the app is focused.
+        refreshOpaqueBacking(synchronously: !NSApp.isActive)
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        refreshOpaqueBacking(synchronously: true)
+    }
+
+    override func viewWillDraw() {
+        disableFullRedrawOnAnyChanges = false
+        super.viewWillDraw()
+        layer?.contentsFormat = .RGBA16Float
+        makeLayerOpaque()
+    }
+
+    /// Lock screen, sleep, and GPU resets dump the layer backing store.
+    /// Empty TUI cells then composite as holes and a terminal behind shows
+    /// through until something dirties the whole view. Rebuild the opaque
+    /// layer and paint immediately.
+    func refreshOpaqueBacking(synchronously: Bool = true) {
+        disableFullRedrawOnAnyChanges = false
+        makeLayerOpaque()
+        setNeedsDisplay(bounds)
+        guard synchronously, window != nil, !isHidden else { return }
+        updateDisplay(notifyAccessibility: false)
+        displayIgnoringOpacity(bounds)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        disableFullRedrawOnAnyChanges = false
+        let bg = nativeBackgroundColor.withAlphaComponent(1)
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.setBlendMode(.copy)
+            ctx.setFillColor(bg.cgColor)
+            ctx.fill(bounds)
+            ctx.restoreGState()
+        } else {
+            bg.setFill()
+            bounds.fill(using: .copy)
+        }
+        super.draw(bounds)
     }
 
     override func layout() {
         super.layout()
         hideNativeScroller()
+        if getTerminal().isCurrentBufferAlternate {
+            setNeedsDisplay(bounds)
+        }
+    }
+
+    private func makeLayerOpaque() {
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        disableFullRedrawOnAnyChanges = false
+        guard let layer else { return }
+        layer.isOpaque = true
+        layer.opacity = 1
+        layer.masksToBounds = true
+        layer.contentsFormat = .RGBA16Float
+        layer.backgroundColor = nativeBackgroundColor.withAlphaComponent(1).cgColor
     }
 
     override func cursorStyleChanged(source: Terminal, newStyle: CursorStyle) {
@@ -141,6 +281,10 @@ final class ShuttleTermView: LocalProcessTerminalView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if ShuttleTerminalSession.isMouseReportingShortcut(event) {
+            (window?.delegate as? ShuttleTerminalSession)?.toggleAllowMouseReporting()
+            return
+        }
         if isCtrlC(event) {
             if interceptCtrlC?() == true {
                 let now = ProcessInfo.processInfo.systemUptime

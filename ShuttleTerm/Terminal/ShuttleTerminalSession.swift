@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import QuartzCore
 
 final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerminalViewDelegate, NSSearchFieldDelegate {
     let window: NSWindow
@@ -14,7 +15,15 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     let reconnect: Bool
     let attentionId = UUID().uuidString
     var layoutFrame: NSRect?
-    var workspaceParked = false
+    /// Parked overflow stays out of hit-testing. AppKit can still return an
+    /// `orderOut` window from `windowNumber(at:)` and steal hover-focus from
+    /// the two visible columns.
+    var workspaceParked = false {
+        didSet {
+            window.ignoresMouseEvents = workspaceParked && !isClosing
+        }
+    }
+    var isClosing = false
 
     private let terminal: ShuttleTermView
     private var theme: ShuttleTerminalTheme
@@ -38,6 +47,9 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     private let dimOverlay = FocusDimView()
     private let focusBorder = FocusBorderView()
     private let lockOverlay = ShuttleLockOverlayView()
+    private var modeToast: ModeToastView?
+    private var modeToastWork: DispatchWorkItem?
+    private var lastMouseToggleAt: TimeInterval = 0
     private var appLocked = false
     private let titleLabel = NSTextField(labelWithString: "")
     private let gutter: CGFloat = 12
@@ -45,15 +57,22 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     private var terminalPadLeading: NSLayoutConstraint!
     private var terminalPadTrailing: NSLayoutConstraint!
     private var terminalPadBottom: NSLayoutConstraint!
+    private var holderLeading: NSLayoutConstraint!
+    private var holderTrailing: NSLayoutConstraint!
+    private var panClipActive = false
     private var edgePad: CGFloat = 12
     private var rewritingInput = false
     private var grokPending = false
     private var grokLaunchSent = false
     private var grokDidRun = false
     private var grokPendingAt: Date?
+    private var didWipeShellForGrok = false
     private var lastAltScreen = false
     private var paddingCheckWork: DispatchWorkItem?
+    private var backgroundOpaqueWork: DispatchWorkItem?
+    private var resignKeyOpaqueWork: DispatchWorkItem?
     private var chromeDragActive = false
+    private var chromeDragStartFrame: NSRect?
     private var droppedToLoginShell = false
     private var cancelReconnect = false
     private var awaitingReconnect = false
@@ -62,6 +81,7 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     private var afterWatchStart: Date?
     private var lastHostOutput: Date?
     private var recentOutput = ""
+    private var sawUnexpectedDrop = false
     private var typedQueue: [String] = []
     private var restoring = false
     private var pendingRestoreText: String?
@@ -83,12 +103,32 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     private var agentSeenBusyTitle = false
     private var agentTitleBusy = false
     private var attentionDismissed = false
+    private var agentProceedPromptVisible = false
+    private var proceedPromptFromOsc = false
+    private var proceedPromptBody: String?
+    private var proceedScanWork: DispatchWorkItem?
+    private var didInstallProgramStatusOsc = false
+    private static let proceedAttentionBody = "Waiting for you to proceed"
 
     var isRunning: Bool { running }
     var themeName: String { theme.name }
     var currentFontFamily: String { fontFamily }
-    var attentionTitle: String { hostTitle }
-    var attentionBody: String { "Action required" }
+    var attentionTitle: String {
+        let name = hostTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return name }
+        let windowName = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !windowName.isEmpty, windowName != "Locked" { return windowName }
+        return "Terminal"
+    }
+    var attentionBody: String {
+        if let proceedPromptBody, !proceedPromptBody.isEmpty {
+            return proceedPromptBody
+        }
+        if agentProceedPromptVisible {
+            return Self.proceedAttentionBody
+        }
+        return "Action required"
+    }
     var isRestoring: Bool { restoring }
     var suppressesAttention: Bool { pointerInside || attentionDismissed }
     var reportsBellAsAttention: Bool {
@@ -109,6 +149,11 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
 
     func markAttentionDismissed() {
         attentionDismissed = true
+    }
+
+    func acknowledgeAttention() {
+        attentionDismissed = true
+        ShuttleAttention.shared.clear(self)
     }
 
     func applyHalfDisplayWindowLock(_ locked: Bool) {
@@ -178,7 +223,7 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
 
         let contentRect = NSRect(x: 0, y: 0, width: 720, height: 440)
         let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        window = NSWindow(
+        window = ShuttleTermWindow(
             contentRect: contentRect,
             styleMask: style,
             backing: .buffered,
@@ -193,8 +238,11 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         window.backgroundColor = theme.background
         window.isOpaque = true
         window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        window.animationBehavior = .none
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
+        window.isMovableByWindowBackground = false
         if restoreFrame == nil {
             window.setFrameAutosaveName("ShuttleTerm.\(reuseKey)")
         }
@@ -269,14 +317,21 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         } else {
             NSApp.activate(ignoringOtherApps: true)
         }
-        ShuttleTerminalController.shared.revealInWorkspace(self)
-        window.makeKeyAndOrderFront(nil)
+        let restoring = ShuttleTerminalController.shared.isRestoringSavedWindows
+        let deferOrder = restoring && ShuttleWindowChrome.usesHalfDisplay
+        if !deferOrder {
+            if !restoring {
+                ShuttleTerminalController.shared.revealInWorkspace(self)
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
         window.layoutIfNeeded()
         terminal.layoutSubtreeIfNeeded()
         alignTerminalPaddingToCells(layoutNow: true)
         reportTerminalFocus()
         restoreReady = true
         flushRestoredBufferIfNeeded()
+        if deferOrder { return }
         if ShuttleAppLock.shared.isLocked {
             window.makeFirstResponder(lockOverlay)
         } else if !findVisible {
@@ -349,10 +404,13 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         fontFamily = theme.fontFamily
         configureTerminal()
         window.backgroundColor = theme.background
+        window.isOpaque = true
         if let layer = window.contentView?.layer {
+            layer.isOpaque = true
             layer.backgroundColor = theme.background.cgColor
         }
         if let layer = hoverView?.layer {
+            layer.isOpaque = true
             layer.backgroundColor = theme.background.cgColor
         }
         terminal.font = theme.font
@@ -380,11 +438,13 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
 
     func mouseEnteredWindow() {
         if appLocked { return }
+        if workspaceParked || window.ignoresMouseEvents { return }
+        guard containsPointer(NSEvent.mouseLocation) else { return }
         pointerInside = true
-        attentionDismissed = true
-        ShuttleAttention.shared.clear(self)
-        if ShuttleTerminalController.shared.focusOnHover, NSApp.isActive {
-            window.makeKey()
+        if ShuttleTerminalController.shared.mayStealFocusOnHover {
+            if !window.isKeyWindow {
+                window.makeKey()
+            }
             if !findVisible {
                 window.makeFirstResponder(terminal)
             }
@@ -515,36 +575,157 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         terminal.feed(text: "\u{1b}[2J\u{1b}[H")
     }
 
+    var allowMouseReporting: Bool {
+        terminal.allowMouseReporting
+    }
+
+    /// True when this window's process is a full-screen TUI that should receive
+    /// vertical trackpad scrolling instead of the half-screen pager.
+    var usesApplicationScroll: Bool {
+        terminal.getTerminal().isCurrentBufferAlternate
+            || grokPending || grokDidRun || grokLaunchSent
+    }
+
+    /// Grok/Claude/Codex-style agent in this window. Wheel should be SGR, not
+    /// shell scrollback.
+    var isAgentTUI: Bool {
+        if grokPending || grokDidRun || grokLaunchSent { return true }
+        guard terminal.getTerminal().isCurrentBufferAlternate else { return false }
+        return ShuttleGrokResume.isAgentInvocation(command)
+            || ShuttleGrokResume.isAgentInvocation(afterCommand)
+    }
+
+    var isFindFieldEditing: Bool {
+        findVisible && (
+            window.firstResponder === findField
+                || window.firstResponder === findField.currentEditor()
+        )
+    }
+
+    /// ⌘R on any layout: hardware ANSI R, or the key that types "r".
+    static func isMouseReportingShortcut(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown else { return false }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.command) else { return false }
+        if !flags.intersection([.shift, .option, .control]).isEmpty { return false }
+        if event.keyCode == 15 { return true }
+        return event.charactersIgnoringModifiers?.lowercased() == "r"
+    }
+
+    func containsPointer(_ screenPoint: NSPoint) -> Bool {
+        acceptsPointer(at: screenPoint) && Self.isFrontmost(window, at: screenPoint)
+    }
+
+    /// Visible windows that should take hover, scroll, and ⌘R. Parked overflow
+    /// columns keep a stale frame and must not steal those. Hit-test the
+    /// intended layout frame: AppKit may clamp a hanging third column onto
+    /// the two visible ones, and `window.frame` then covers the wrong column.
+    func acceptsPointer(at screenPoint: NSPoint) -> Bool {
+        guard !isClosing, !workspaceParked, !window.ignoresMouseEvents, window.isVisible else {
+            return false
+        }
+        return pointerHitFrame().insetBy(dx: -2, dy: -2).contains(screenPoint)
+    }
+
+    /// Layout position in half mode (`layoutFrame` plus pan). During a chrome
+    /// drag the live window frame is the source of truth.
+    func pointerHitFrame() -> NSRect {
+        if chromeDragActive { return window.frame }
+        if ShuttleWindowChrome.usesHalfDisplay, let layout = layoutFrame {
+            return layout.offsetBy(dx: ShuttleTerminalController.shared.currentWorkspacePan, dy: 0)
+        }
+        return window.frame
+    }
+
+    func toggleAllowMouseReporting() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastMouseToggleAt >= 0.15 {
+            lastMouseToggleAt = now
+            terminal.allowMouseReporting.toggle()
+        }
+        if terminal.allowMouseReporting {
+            terminal.getTerminal().restoreSgrMouseTrackingIfNeeded()
+        }
+        if !window.isKeyWindow {
+            window.makeKey()
+        }
+        window.makeFirstResponder(terminal)
+        showMouseReportingToast()
+    }
+
+    private func showMouseReportingToast() {
+        let on = terminal.allowMouseReporting
+        let toast: ModeToastView
+        if let modeToast {
+            toast = modeToast
+        } else {
+            let view = ModeToastView()
+            view.translatesAutoresizingMaskIntoConstraints = false
+            window.contentView?.addSubview(view)
+            if let content = window.contentView {
+                NSLayoutConstraint.activate([
+                    view.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                    view.centerYAnchor.constraint(equalTo: content.centerYAnchor)
+                ])
+            }
+            modeToast = view
+            toast = view
+        }
+        toast.setOn(on)
+        toast.alphaValue = 1
+        toast.isHidden = false
+        toast.layer?.removeAllAnimations()
+        modeToastWork?.cancel()
+        let work = DispatchWorkItem { [weak self, weak toast] in
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.2
+                toast?.animator().alphaValue = 0
+            } completionHandler: {
+                guard toast?.alphaValue == 0 else { return }
+                toast?.isHidden = true
+            }
+            self?.modeToastWork = nil
+        }
+        modeToastWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
+    }
+
     // MARK: - Window
 
     func windowWillClose(_ notification: Notification) {
+        isClosing = true
+        workspaceParked = false
+        layoutFrame = nil
         running = false
         cancelReconnect = true
         awaitingReconnect = false
         rebootHoldActive = false
         reconnectWork?.cancel()
         afterPoll?.cancel()
+        proceedScanWork?.cancel()
+        backgroundOpaqueWork?.cancel()
+        resignKeyOpaqueWork?.cancel()
         removeMouseMonitor()
+        modeToastWork?.cancel()
+        modeToast?.removeFromSuperview()
         ShuttleAttention.shared.clear(self)
         terminal.processDelegate = nil
         terminal.terminate()
-    }
-
-    func windowDidClose(_ notification: Notification) {
         window.delegate = nil
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            ShuttleTerminalController.shared.sessionDidClose(self)
-        }
+        ShuttleTerminalController.shared.sessionDidClose(self)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        attentionDismissed = true
-        ShuttleAttention.shared.clear(self)
+        backgroundOpaqueWork?.cancel()
+        resignKeyOpaqueWork?.cancel()
         ShuttleTerminalController.shared.sessionDidBecomeKey(self)
+        acknowledgeAttention()
         applyFocusAppearance()
         applyCaretStyle()
         reportTerminalFocus()
+        if isAgentTUI {
+            terminal.getTerminal().restoreSgrMouseTrackingIfNeeded()
+        }
         if ShuttleAppLock.shared.isLocked {
             window.makeFirstResponder(lockOverlay)
             return
@@ -568,9 +749,20 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         applyFocusAppearance()
         reportTerminalFocus()
         raiseAttentionIfWaitingInBackground()
+        // Focus-out makes Grok redraw a few cells. Paint the full opaque
+        // view now and once more after that redraw, or leftover shell
+        // glyphs sit in empty TUI cells until the window is key again.
+        refreshOpaqueCompositing()
+        resignKeyOpaqueWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.refreshOpaqueCompositing()
+        }
+        resignKeyOpaqueWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
 
     func windowDidMove(_ notification: Notification) {
+        if workspaceParked { return }
         if !chromeDragActive, !ShuttleTerminalController.shared.isApplyingWorkspaceLayout {
             ShuttleWindowChrome.constrain(window, magnetic: false)
             ShuttleTerminalController.shared.syncLayoutFrame(self)
@@ -609,9 +801,30 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
 
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         if ShuttleWindowChrome.usesHalfDisplay {
+            if ShuttleTerminalController.shared.isApplyingWorkspaceLayout {
+                return frameSize
+            }
             return sender.frame.size
         }
         return frameSize
+    }
+
+    /// Fade and scale a column that is leaving the half so it recedes behind
+    /// the remaining windows instead of clipping at the inner edge.
+    func applyPanExit(fade: CGFloat, scale: CGFloat) {
+        panClipActive = fade < 0.995 || scale < 0.995
+        ShuttleWindowChrome.applyPanVisuals(window, fade: fade, scale: scale)
+    }
+
+    func clearPanExit() {
+        panClipActive = false
+        if abs(holderLeading.constant) > 0.1 {
+            holderLeading.constant = 0
+        }
+        if abs(holderTrailing.constant) > 0.1 {
+            holderTrailing.constant = 0
+        }
+        ShuttleWindowChrome.resetPanVisuals(window)
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -649,6 +862,7 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     func processTerminated(source: TerminalView, exitCode: Int32?) {
         let finish = { [weak self] in
             guard let self else { return }
+            self.resetEmulatorAfterDisconnect()
             if self.launchingSuccessor {
                 return
             }
@@ -667,11 +881,19 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
                 self.beginRebootReconnect()
                 return
             }
-            if self.shouldReconnectAfterExit(exitCode) {
-                self.scheduleReconnect()
-                return
+            // "broken pipe" often arrives in the same PTY burst as EOF. Wait
+            // a beat so recentOutput / sawUnexpectedDrop can catch it before
+            // we decide this was a clean logout.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self else { return }
+                if self.droppedToLoginShell || self.cancelReconnect { return }
+                if self.awaitingReconnect { return }
+                if self.shouldReconnectAfterExit(exitCode) {
+                    self.scheduleReconnect()
+                    return
+                }
+                self.dropToLoginShell()
             }
-            self.dropToLoginShell()
         }
         if Thread.isMainThread {
             finish()
@@ -707,17 +929,25 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     // MARK: - Private
 
     private func configureTerminal() {
+        terminal.disableFullRedrawOnAnyChanges = false
         terminal.nativeForegroundColor = theme.foreground
-        terminal.nativeBackgroundColor = theme.background
+        terminal.nativeBackgroundColor = theme.background.withAlphaComponent(1)
+        terminal.backgroundOpacity = 1
         terminal.caretColor = theme.foreground
         terminal.optionAsMetaKey = true
         terminal.allowMouseReporting = true
         terminal.linkHighlightMode = .always
         terminal.linkReporting = .implicit
         terminal.scrollerStyle = .overlay
+        installProgramStatusOscIfNeeded()
         applyCaretStyle()
+        window.isOpaque = true
+        window.alphaValue = 1
+        window.backgroundColor = theme.background.withAlphaComponent(1)
         if let layer = terminal.layer {
-            layer.backgroundColor = theme.background.cgColor
+            layer.isOpaque = true
+            layer.opacity = 1
+            layer.backgroundColor = theme.background.withAlphaComponent(1).cgColor
         }
     }
 
@@ -725,8 +955,13 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         let content = HoverContentView(frame: window.contentView?.bounds ?? .zero)
         content.session = self
         content.wantsLayer = true
+        content.layer?.isOpaque = true
+        content.layer?.masksToBounds = true
         content.layer?.backgroundColor = theme.background.cgColor
         content.autoresizingMask = [.width, .height]
+        if #available(macOS 14.0, *) {
+            content.clipsToBounds = true
+        }
         hoverView = content
 
         makeFindBar()
@@ -734,6 +969,7 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
 
         let terminalHolder = TerminalHolderView()
         terminalHolder.wantsLayer = true
+        terminalHolder.layer?.isOpaque = true
         terminalHolder.layer?.backgroundColor = theme.background.cgColor
         terminalHolder.translatesAutoresizingMaskIntoConstraints = false
         terminalHolder.onLayout = { [weak self] in
@@ -760,6 +996,8 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
 
         findBarHeight = findBar.heightAnchor.constraint(equalToConstant: 0)
         findBar.isHidden = true
+        holderLeading = terminalHolder.leadingAnchor.constraint(equalTo: content.leadingAnchor)
+        holderTrailing = terminalHolder.trailingAnchor.constraint(equalTo: content.trailingAnchor)
 
         let pad = grokPending ? 0 : gutter
         edgePad = pad
@@ -775,8 +1013,8 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
             findBarHeight,
 
             terminalHolder.topAnchor.constraint(equalTo: findBar.bottomAnchor),
-            terminalHolder.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            terminalHolder.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            holderLeading,
+            holderTrailing,
             terminalHolder.bottomAnchor.constraint(equalTo: content.bottomAnchor),
 
             terminalPadTop,
@@ -827,8 +1065,56 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
             if window.isKeyWindow, !findVisible {
                 window.makeFirstResponder(terminal)
             }
-            terminal.needsDisplay = true
+            refreshOpaqueCompositing()
         }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard window.occlusionState.contains(.visible) else { return }
+        refreshOpaqueCompositing()
+    }
+
+    /// Grok keeps updating while another app is focused. Those paints are
+    /// clipped to the thinking-timer dirty rect, so empty cells keep leftover
+    /// shell glyphs until ShuttleTerm is key again.
+    private func scheduleBackgroundOpaqueRefresh() {
+        backgroundOpaqueWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !NSApp.isActive else { return }
+            self.refreshOpaqueCompositing()
+        }
+        backgroundOpaqueWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+    }
+
+    /// After lock screen, sleep, or a GPU reset the window layer can come
+    /// back empty. Empty Grok cells then show the terminal behind. Re-apply
+    /// opaque flags and paint the full view.
+    func refreshOpaqueCompositing() {
+        guard !isClosing else { return }
+        configureTerminal()
+        let bg = theme.background.withAlphaComponent(1).cgColor
+        if let content = hoverView ?? window.contentView {
+            content.wantsLayer = true
+            content.layer?.isOpaque = true
+            content.layer?.opacity = 1
+            content.layer?.backgroundColor = bg
+        }
+        if let holder = window.contentView?.subviews.first(where: { $0 is TerminalHolderView }) {
+            holder.wantsLayer = true
+            holder.layer?.isOpaque = true
+            holder.layer?.backgroundColor = bg
+            if !panClipActive {
+                holder.layer?.opacity = 1
+            }
+        }
+        if !panClipActive, !ShuttleTerminalController.shared.isApplyingWorkspaceLayout {
+            window.alphaValue = 1
+            window.isOpaque = true
+        }
+        if workspaceParked || terminal.isHidden { return }
+        let sync = !ShuttleTerminalController.shared.isApplyingWorkspaceLayout
+        terminal.refreshOpaqueBacking(synchronously: sync)
     }
 
     private func makeTitlebarOverlay() {
@@ -932,6 +1218,7 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         launchingSuccessor = false
         typedInputLine = ""
         recentOutput = ""
+        sawUnexpectedDrop = false
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let remote = command.trimmingCharacters(in: .whitespacesAndNewlines)
         let script = remote.hasPrefix("exec ") ? remote : "exec \(remote)"
@@ -995,12 +1282,17 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         launchingSuccessor = false
         typedInputLine = ""
         recentOutput = ""
+        sawUnexpectedDrop = false
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         let execName = "-" + (shell as NSString).lastPathComponent
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var args: [String] = []
+        if (shell as NSString).lastPathComponent == "zsh" {
+            args = ["-o", "HIST_IGNORE_SPACE"]
+        }
         terminal.startProcess(
             executable: shell,
-            args: [],
+            args: args,
             environment: processEnvironment(allowHistory: true),
             execName: execName,
             currentDirectory: home
@@ -1033,20 +1325,28 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         droppedToLoginShell = true
         clearGrokFullWindow()
         applyTerminalPadding(gutter)
+        resetEmulatorAfterDisconnect()
         DispatchQueue.main.async { [weak self] in
-            self?.startLoginShell()
+            guard let self else { return }
+            self.appendHostCommandToHistory(afterAgent: false)
+            self.startLoginShell()
         }
     }
 
     private func shouldReconnectAfterExit(_ rawStatus: Int32?) -> Bool {
         guard reconnect, !cancelReconnect else { return false }
-        if looksLikeUnexpectedDrop() { return true }
+        if sawUnexpectedDrop || looksLikeUnexpectedDrop() { return true }
         if looksLikeCleanLogout() { return false }
+        // waitpid failed or raced: do not treat that as a clean exit 0.
+        if rawStatus == nil { return true }
         let code = decodeWaitStatus(rawStatus)
-        // ssh uses 255 for its own errors (drop, reset, refused). Any other
-        // exit is the remote shell/command ending — `exit` / `logout`.
+        // ssh uses 255 for its own errors (drop, reset, refused). SIGPIPE is
+        // 141. A coding-agent SSH that dies without a logout line is a drop.
         if code == 255 { return true }
-        if code == 141 { return true } // SIGPIPE
+        if code == 141 { return true }
+        if grokDidRun || grokLaunchSent || grokPending, code != 0 {
+            return true
+        }
         if code == 0 || (1...254).contains(code) { return false }
         if code == 129 { return false } // SIGHUP from a closed session
         return true
@@ -1091,8 +1391,12 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         let text = stripControlSequences(recentOutput)
         let patterns = [
             #"(?i)broken pipe"#,
+            #"(?i)packet_write"#,
+            #"(?i)client_loop"#,
             #"(?i)connection reset"#,
             #"(?i)connection timed out"#,
+            #"(?i)connection lost"#,
+            #"(?i)closed unexpectedly"#,
             #"(?i)network is unreachable"#,
             #"(?i)no route to host"#,
             #"(?i)connection refused"#
@@ -1109,11 +1413,16 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         return false
     }
 
-    private func scheduleReconnect(after delay: TimeInterval = 2) {
+    private func scheduleReconnect(after delay: TimeInterval = 5) {
+        let announce = !awaitingReconnect
         awaitingReconnect = true
         afterSent = false
         afterPoll?.cancel()
         reconnectWork?.cancel()
+        if announce {
+            let seconds = max(1, Int(delay.rounded()))
+            terminal.feed(text: "\r\nDisconnected. Reconnecting in \(seconds)s… (press Ctrl-C to cancel)\r\n")
+        }
         let work = DispatchWorkItem { [weak self] in
             self?.launchSuccessorProcess()
         }
@@ -1227,6 +1536,12 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
             environment["HISTFILE"] = "/dev/null"
             environment["HISTSIZE"] = "0"
             environment["HISTFILESIZE"] = "0"
+        } else if let control = environment["HISTCONTROL"] {
+            if !control.contains("ignorespace"), !control.contains("ignoreboth") {
+                environment["HISTCONTROL"] = control.isEmpty ? "ignorespace" : control + ":ignorespace"
+            }
+        } else {
+            environment["HISTCONTROL"] = "ignorespace"
         }
         return environment.map { "\($0.key)=\($0.value)" }
     }
@@ -1283,6 +1598,7 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         terminal.send([0x0d])
         rewritingInput = false
         if ShuttleGrokResume.isAgentInvocation(next) {
+            scheduleGrokCompositingRefresh()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
                 ShuttleTerminalController.shared.schedulePersist()
             }
@@ -1292,20 +1608,88 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         }
     }
 
+    /// Grok and other TUIs enable mouse tracking and the alternate screen.
+    /// After a drop they rarely send the matching DECRST, so mouse moves keep
+    /// injecting CSI reports that show up as garbage. Apply the resets locally.
+    private func resetEmulatorAfterDisconnect() {
+        let term = terminal.getTerminal()
+        let mouseOn = term.mouseMode != .off
+        let alt = term.isCurrentBufferAlternate
+        guard mouseOn || alt else { return }
+        var seq = ""
+        if mouseOn {
+            seq += "\u{1b}[?1003l\u{1b}[?1002l\u{1b}[?1000l\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?1016l\u{1b}[?1004l\u{1b}[?2004l"
+        }
+        if alt {
+            seq += "\u{1b}[?1049l"
+        }
+        terminal.feed(text: seq)
+    }
+
+    /// Append the Settings host command to the history file so Up-arrow can
+    /// recall it. Does not type into the terminal.
+    private func appendHostCommandToHistory(afterAgent: Bool) {
+        let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let after = afterCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recall = afterAgent && ShuttleTermReconnect.isRemote(cmd) ? after : cmd
+        guard !recall.isEmpty, !recall.contains("\n") else { return }
+        let env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let shell = ((env["SHELL"] ?? "/bin/zsh") as NSString).lastPathComponent
+        let path = env["HISTFILE"] ?? (shell == "bash"
+            ? (home as NSString).appendingPathComponent(".bash_history")
+            : (home as NSString).appendingPathComponent(".zsh_history"))
+        let line = shell == "bash"
+            ? recall + "\n"
+            : ": \(Int(Date().timeIntervalSince1970)):0;\(recall)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if FileManager.default.fileExists(atPath: path) {
+            if let handle = FileHandle(forWritingAtPath: path) {
+                handle.seekToEndOfFile()
+                handle.write(data)
+                handle.closeFile()
+            }
+        } else {
+            FileManager.default.createFile(atPath: path, contents: data)
+        }
+    }
+
     private func noteHostOutput(_ slice: ArraySlice<UInt8>) {
         lastHostOutput = Date()
         if let chunk = String(bytes: slice, encoding: .utf8) {
             recentOutput.append(chunk)
-            if recentOutput.count > 4000 {
-                recentOutput.removeFirst(recentOutput.count - 4000)
+            if recentOutput.count > 12000 {
+                recentOutput.removeFirst(recentOutput.count - 12000)
             }
         }
         if looksLikeRebootOutput() {
             beginRebootReconnect()
         }
+        if looksLikeUnexpectedDrop() {
+            sawUnexpectedDrop = true
+            resetEmulatorAfterDisconnect()
+            if reconnect, !cancelReconnect, !droppedToLoginShell, !awaitingReconnect,
+               ShuttleTermReconnect.isRemote(command) {
+                scheduleReconnect()
+            }
+        }
+        scheduleProceedPromptScan()
         let alt = terminal.getTerminal().isCurrentBufferAlternate
+        if !NSApp.isActive, alt || grokPending || grokDidRun || grokLaunchSent {
+            scheduleBackgroundOpaqueRefresh()
+        }
         if alt != lastAltScreen {
+            let leavingAlt = lastAltScreen && !alt
+            let hadAgent = grokDidRun || grokLaunchSent || grokPending
             refreshTerminalPadding()
+            if alt {
+                terminal.refreshOpaqueBacking(synchronously: true)
+            }
+            if leavingAlt, hadAgent {
+                noteProceedPrompt(visible: false, fromOsc: true)
+                appendHostCommandToHistory(afterAgent: true)
+                resetEmulatorAfterDisconnect()
+            }
             return
         }
         if grokPending || grokDidRun || grokLaunchSent || edgePad == 0 {
@@ -1322,16 +1706,41 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         applyTerminalPadding(0)
     }
 
+    /// Local grok is typed into a login shell in this PTY, so the prompt and
+    /// command stay in the primary buffer. Empty TUI cells then show those
+    /// glyphs. Remote grok has no local shell in the PTY. Wipe the layer on
+    /// a short delay so 1049 and the first TUI frame both get a full paint;
+    /// if grok is still on the primary buffer, erase that screen once.
+    private func scheduleGrokCompositingRefresh() {
+        for delay in [0.08, 0.25, 0.6] as [TimeInterval] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.refreshGrokCompositing(wipePrimaryIfNeeded: delay >= 0.25)
+            }
+        }
+    }
+
+    private func refreshGrokCompositing(wipePrimaryIfNeeded: Bool) {
+        guard grokLaunchSent || grokPending || grokDidRun else { return }
+        let alt = terminal.getTerminal().isCurrentBufferAlternate
+        if wipePrimaryIfNeeded, !alt, !didWipeShellForGrok {
+            didWipeShellForGrok = true
+            terminal.feed(text: "\u{1b}[H\u{1b}[2J")
+        }
+        terminal.refreshOpaqueBacking(synchronously: true)
+    }
+
     private func clearGrokFullWindow() {
         grokPending = false
         grokLaunchSent = false
         grokDidRun = false
         grokPendingAt = nil
+        didWipeShellForGrok = false
         paddingCheckWork?.cancel()
         paddingCheckWork = nil
         restoredGrokSessionId = nil
         restoredGrokCwd = nil
         restoredAgentKind = nil
+        noteProceedPrompt(visible: false, fromOsc: true)
     }
 
     private func schedulePaddingRefresh() {
@@ -1348,13 +1757,17 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         lastAltScreen = alt
         let running = ShuttleGrokResume.grokProcessRunning(shellPid: terminal.process.shellPid)
         if running {
+            let firstLocalGrok = !grokDidRun
             grokDidRun = true
             grokLaunchSent = true
+            if firstLocalGrok {
+                refreshGrokCompositing(wipePrimaryIfNeeded: true)
+            }
         }
         if alt, grokPending || grokLaunchSent || grokDidRun {
             grokDidRun = true
         }
-        if grokDidRun, !running, !alt {
+        if grokDidRun, !running, !terminal.getTerminal().isCurrentBufferAlternate {
             clearGrokFullWindow()
             applyTerminalPadding(gutter)
             ShuttleTerminalController.shared.schedulePersist()
@@ -1369,7 +1782,7 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
         }
         let wantFull = grokPending || running || grokDidRun
         applyTerminalPadding(wantFull ? 0 : gutter)
-        if grokDidRun, !alt {
+        if grokDidRun || grokPending || grokLaunchSent {
             schedulePaddingRefresh()
         }
     }
@@ -1380,7 +1793,7 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     }
 
     private func alignTerminalPaddingToCells(layoutNow: Bool = false) {
-        guard !isSnappingPad else { return }
+        guard !isSnappingPad, !panClipActive else { return }
         guard terminalPadTop != nil else { return }
         var top = edgePad
         var bottom = edgePad
@@ -1406,6 +1819,12 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
                 window.contentView?.layoutSubtreeIfNeeded()
                 terminal.needsLayout = true
                 terminal.layoutSubtreeIfNeeded()
+            }
+            if terminal.getTerminal().isCurrentBufferAlternate
+                || grokPending || grokDidRun || grokLaunchSent {
+                terminal.refreshOpaqueBacking(synchronously: true)
+            } else {
+                terminal.setNeedsDisplay(terminal.bounds)
             }
         }
     }
@@ -1550,13 +1969,170 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
 
     private func raiseAttentionIfWaitingInBackground() {
         guard reportsBellAsAttention, !isRestoring, !suppressesAttention else { return }
-        if Self.titleNeedsAttention(postedTitle) || (agentSeenBusyTitle && !agentTitleBusy) {
+        if agentProceedPromptVisible
+            || Self.titleNeedsAttention(postedTitle)
+            || (agentSeenBusyTitle && !agentTitleBusy) {
             ShuttleAttention.shared.noteBackgroundWait(from: self)
         }
     }
 
     private static func titleNeedsAttention(_ title: String) -> Bool {
         title.range(of: "Action Required", options: .caseInsensitive) != nil
+    }
+
+    private func installProgramStatusOscIfNeeded() {
+        guard !didInstallProgramStatusOsc else { return }
+        didInstallProgramStatusOsc = true
+        terminal.getTerminal().registerOscHandler(code: 7501) { [weak self] data in
+            let copy = Array(data)
+            let apply = {
+                self?.handleProgramStatusOsc(copy[...])
+            }
+            if Thread.isMainThread {
+                apply()
+            } else {
+                DispatchQueue.main.async {
+                    apply()
+                }
+            }
+        }
+    }
+
+    /// OSC 7501 program status (Grok reports `blocked` for a permission
+    /// prompt, question card, or sign-in). Reply to the probe so Grok sends
+    /// reports; raise one macOS notification while the window is unfocused.
+    private func handleProgramStatusOsc(_ data: ArraySlice<UInt8>) {
+        guard let text = String(bytes: data, encoding: .utf8) else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "?" || trimmed.hasPrefix("?") {
+            let reply = "\u{1b}]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\u{1b}\\"
+            terminal.getTerminal().sendResponse(text: reply)
+            return
+        }
+        var pairs: [String: String] = [:]
+        for pair in trimmed.split(separator: ":") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            let key = kv[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let value = kv[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty {
+                pairs[key] = value
+            }
+        }
+        guard let state = pairs["state"]?.lowercased() else { return }
+        switch state {
+        case "blocked":
+            let kind = pairs["kind"]?.lowercased()
+            let waiting = kind == nil
+                || kind == "permission"
+                || kind == "question"
+                || kind == "auth"
+            if waiting {
+                noteProceedPrompt(
+                    visible: true,
+                    fromOsc: true,
+                    body: Self.decodeProgramStatusMessage(pairs["msg"])
+                )
+            }
+        case "working", "idle", "done", "error", "clear":
+            noteProceedPrompt(visible: false, fromOsc: true)
+        default:
+            break
+        }
+    }
+
+    private static func decodeProgramStatusMessage(_ encoded: String?) -> String? {
+        guard var encoded, !encoded.isEmpty else { return nil }
+        let pad = (4 - encoded.count % 4) % 4
+        if pad > 0 {
+            encoded.append(String(repeating: "=", count: pad))
+        }
+        guard let data = Data(base64Encoded: encoded),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        if text.unicodeScalars.contains(where: {
+            $0.value < 0x20 || (0x7F...0x9F).contains($0.value)
+        }) {
+            return nil
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func scheduleProceedPromptScan() {
+        guard reportsBellAsAttention, !isRestoring else { return }
+        proceedScanWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.considerScreenProceedPrompt()
+        }
+        proceedScanWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func considerScreenProceedPrompt() {
+        guard reportsBellAsAttention, !isRestoring else { return }
+        let looks = Self.screenLooksLikeProceedPrompt(visibleScreenText())
+        if looks {
+            noteProceedPrompt(visible: true, fromOsc: false)
+        } else if agentProceedPromptVisible, !proceedPromptFromOsc {
+            noteProceedPrompt(visible: false, fromOsc: false)
+        }
+    }
+
+    private func visibleScreenText() -> String {
+        let term = terminal.getTerminal()
+        let start = max(0, term.buffer.yDisp)
+        var text = ""
+        text.reserveCapacity(term.rows * (term.cols + 1))
+        for offset in 0..<term.rows {
+            let row = start + offset
+            for col in 0..<term.cols {
+                text.append(term.getCharacter(col: col, row: row) ?? " ")
+            }
+            text.append("\n")
+        }
+        return text
+    }
+
+    private static func screenLooksLikeProceedPrompt(_ text: String) -> Bool {
+        let hay = text.lowercased()
+        if hay.contains("allow once") { return true }
+        if hay.contains("reject once") { return true }
+        if hay.contains("always allow on all sessions") { return true }
+        if hay.contains("always allow this command") { return true }
+        if hay.contains("do you trust the contents of this directory") { return true }
+        if hay.contains("waiting for approval") { return true }
+        if hay.contains("yes, proceed"), hay.contains("directory") { return true }
+        return false
+    }
+
+    private func noteProceedPrompt(visible: Bool, fromOsc: Bool, body: String? = nil) {
+        if visible {
+            if fromOsc {
+                proceedPromptFromOsc = true
+            }
+            if let body, !body.isEmpty {
+                proceedPromptBody = body
+            }
+            let isNew = !agentProceedPromptVisible
+            agentProceedPromptVisible = true
+            if isNew {
+                attentionDismissed = false
+            }
+            ShuttleAttention.shared.noteNotify(from: self)
+            return
+        }
+        if fromOsc {
+            proceedPromptFromOsc = false
+        } else if proceedPromptFromOsc {
+            return
+        }
+        guard agentProceedPromptVisible else { return }
+        agentProceedPromptVisible = false
+        proceedPromptBody = nil
+        attentionDismissed = false
+        ShuttleAttention.shared.clear(self)
     }
 
     private static func titleLooksBusy(_ title: String) -> Bool {
@@ -1596,6 +2172,9 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
                 self.handleCommandFlags(event.modifierFlags)
                 return event
             }
+            if event.type == .leftMouseDown, event.window == self.window {
+                self.dismissAttentionFromUserClick()
+            }
             self.handleMonitoredMouse()
             if event.window == self.window {
                 return self.interceptChromeMouse(event)
@@ -1625,8 +2204,11 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
             }
             return
         }
-        if !pointerInside {
-            pointerInside = true
+        // A pan disables hover-focus, so `pointerInside` can stick true without
+        // `makeKey`. Retry on every move, not only the enter edge.
+        let wasInside = pointerInside
+        pointerInside = true
+        if !wasInside || !window.isKeyWindow {
             mouseEnteredWindow()
         }
         let windowPoint = window.convertPoint(fromScreen: screenPoint)
@@ -1673,11 +2255,33 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     }
 
     private func pointerIsOverWindow(_ screenPoint: NSPoint) -> Bool {
-        var frame = window.frame
-        // NSRect.contains excludes the max X/Y edges; the title bar sits on max Y.
-        frame.size.width += 1
-        frame.size.height += 8
-        return frame.contains(screenPoint)
+        Self.isFrontmost(window, at: screenPoint)
+    }
+
+    /// True when this window is the frontmost ShuttleTerm window at `screenPoint`.
+    /// Sibling terminals are ranked by layout, not `windowNumber(at:)`: a
+    /// hanging third column can still sit in the window list over columns 1–2
+    /// and would otherwise block hover until you page to columns 2–3.
+    /// Settings, About, Help, and other non-session windows still win.
+    private static func isFrontmost(_ window: NSWindow, at screenPoint: NSPoint) -> Bool {
+        guard let session = ShuttleTerminalController.shared.session(for: window),
+              session.acceptsPointer(at: screenPoint) else { return false }
+        let hitNumber = NSWindow.windowNumber(
+            at: screenPoint,
+            belowWindowWithWindowNumber: 0
+        )
+        if hitNumber != 0,
+           hitNumber != window.windowNumber,
+           let hitWindow = NSApp.window(withWindowNumber: hitNumber),
+           ShuttleTerminalController.shared.windowBlocksHoverFocus(hitWindow) {
+            return false
+        }
+        return ShuttleTerminalController.shared.isFrontmostSessionWindow(window, at: screenPoint)
+    }
+
+    private func dismissAttentionFromUserClick() {
+        attentionDismissed = true
+        ShuttleAttention.shared.clear(self)
     }
 
     private func interceptChromeMouse(_ event: NSEvent) -> NSEvent? {
@@ -1822,6 +2426,7 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     func beginChromeDrag(with event: NSEvent) {
         if chromeDragActive { return }
         chromeDragActive = true
+        chromeDragStartFrame = window.frame
         terminal.setChromeDragActive(true)
         terminal.selection.active = false
         terminal.setNeedsDisplay(terminal.bounds)
@@ -1839,10 +2444,24 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
 
     private func finishChromeDrag() {
         guard chromeDragActive else { return }
+        let startFrame = chromeDragStartFrame
+        chromeDragStartFrame = nil
         chromeDragActive = false
         terminal.setChromeDragActive(false)
-        ShuttleWindowChrome.constrain(window, magnetic: ShuttleWindowChrome.usesHalfDisplay)
-        if !ShuttleWindowChrome.usesHalfDisplay {
+        if ShuttleWindowChrome.usesHalfDisplay {
+            // A click on the titlebar / traffic-light strip still runs trackDrag.
+            // Settling that as a drop pans the carousel back to columns 1–2.
+            let moved = startFrame.map {
+                abs($0.minX - window.frame.minX) >= 6
+                    || abs($0.minY - window.frame.minY) >= 6
+                    || abs($0.width - window.frame.width) >= 6
+                    || abs($0.height - window.frame.height) >= 6
+            } ?? true
+            if moved {
+                ShuttleTerminalController.shared.settleDraggedWindow(self)
+            }
+        } else {
+            ShuttleWindowChrome.constrain(window, magnetic: false)
             ShuttleTerminalController.shared.rememberWindowSize(window.frame.size)
         }
         applyFocusAppearance()
@@ -1881,6 +2500,7 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     func snapshot() -> ShuttleWindowSnapshot {
         let live = ShuttleGrokResume.liveSession(shellPid: terminal.process.shellPid)
         let cwd = live.flatMap { $0.cwd ?? ShuttleGrokResume.path(fromOSC: directory) }
+        let frame = layoutFrame ?? window.frame
         return ShuttleWindowSnapshot(
             cmd: command,
             after: afterCommand,
@@ -1889,10 +2509,10 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
             font: fontFamily,
             fontSize: Double(fontSize),
             reconnect: reconnect,
-            x: Double(window.frame.origin.x),
-            y: Double(window.frame.origin.y),
-            width: Double(window.frame.size.width),
-            height: Double(window.frame.size.height),
+            x: Double(frame.origin.x),
+            y: Double(frame.origin.y),
+            width: Double(frame.size.width),
+            height: Double(frame.size.height),
             buffer: captureBuffer(),
             grokSessionId: live?.id,
             grokCwd: cwd,
@@ -1905,12 +2525,18 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     }
 
     private func applyFocusAppearance() {
-        let focused = window.isKeyWindow
+        let focused = window.isKeyWindow && NSApp.isActive
         let dark = isDarkThemeBackground()
         let dim: CGFloat = focused ? 0 : (dark ? 0.14 : 0.08)
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.12
-            dimOverlay.animator().alphaValue = dim
+        // Animating the dim overlay while the app is resigning snapshots a
+        // layer AppKit is about to dump; leftover Grok cells show through.
+        if NSApp.isActive {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                dimOverlay.animator().alphaValue = dim
+            }
+        } else {
+            dimOverlay.alphaValue = dim
         }
         if let layer = hoverView?.layer ?? window.contentView?.layer {
             layer.borderWidth = 0
@@ -2037,13 +2663,22 @@ final class ShuttleTerminalSession: NSObject, NSWindowDelegate, LocalProcessTerm
     }
 
     private static func clampedFrame(_ frame: NSRect) -> NSRect {
-        let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(frame) }) ?? NSScreen.main
-        let vis = ShuttleWindowChrome.workspace(on: screen)
+        let screen = NSScreen.screens.first(where: {
+            $0.visibleFrame.intersects(frame)
+                || ShuttleWindowChrome.layoutBounds(on: $0).intersects(frame)
+        }) ?? NSScreen.main
+        let vis = screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let bounds = ShuttleWindowChrome.usesHalfDisplay
+            ? ShuttleWindowChrome.layoutBounds(in: vis)
+            : vis
+        let maxW = ShuttleWindowChrome.workspace(in: vis).width
         var f = frame
-        f.size.width = min(max(f.width, min(360, vis.width)), vis.width)
+        f.size.width = min(max(f.width, min(360, maxW)), maxW)
         f.size.height = min(max(f.height, min(180, vis.height)), vis.height)
-        if f.maxX > vis.maxX { f.origin.x = vis.maxX - f.width }
-        if f.minX < vis.minX { f.origin.x = vis.minX }
+        if f.maxX > bounds.maxX { f.origin.x = bounds.maxX - f.width }
+        if f.minX < bounds.minX { f.origin.x = bounds.minX }
         if f.maxY > vis.maxY { f.origin.y = vis.maxY - f.height }
         if f.minY < vis.minY { f.origin.y = vis.minY }
         return f
@@ -2183,11 +2818,37 @@ enum ShuttleTermReconnect {
     }
 }
 
+/// Lets overflow columns sit past the screen edge in half mode. AppKit's
+/// default constrain pulls those windows onto the two visible columns, so
+/// hover only ever hit the first two.
+private final class ShuttleTermWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        guard ShuttleWindowChrome.usesHalfDisplay else {
+            return super.constrainFrameRect(frameRect, to: screen)
+        }
+        let vis = (screen ?? self.screen)?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? frameRect
+        let bounds = ShuttleWindowChrome.layoutBounds(in: vis)
+        var frame = frameRect
+        if frame.maxY > vis.maxY { frame.origin.y = vis.maxY - frame.height }
+        if frame.minY < vis.minY { frame.origin.y = vis.minY }
+        if frame.maxX > bounds.maxX { frame.origin.x = bounds.maxX - frame.width }
+        if frame.minX < bounds.minX { frame.origin.x = bounds.minX }
+        return frame
+    }
+}
+
 enum ShuttleWindowChrome {
     static let snapWidthFraction: CGFloat = 0.33
     static let snapHeightFraction: CGFloat = 0.285
     static let snapDuration: TimeInterval = 0.22
     private static let edgeSnap: CGFloat = 28
+    /// Overflow stays parked until this much of it is in the half. A 1–8 pt
+    /// peek is enough for AppKit to pull the whole column onto the display.
+    static let outerRevealOverlap: CGFloat = 48
+    /// Points past the inner edge before the leaving column fades and scales.
+    private static let panRecedeSlop: CGFloat = 8
 
     static func normalizedDisplaySize(_ value: String?) -> String {
         switch value?.lowercased() {
@@ -2237,6 +2898,10 @@ enum ShuttleWindowChrome {
         return layoutBounds(in: vis)
     }
 
+    static func layoutBounds(for window: NSWindow) -> NSRect {
+        layoutBounds(on: window.screen ?? screen(for: NSEvent.mouseLocation, window: window))
+    }
+
     static func layoutBounds(in vis: NSRect) -> NSRect {
         let view = workspace(in: vis)
         guard usesHalfDisplay else { return view }
@@ -2257,17 +2922,176 @@ enum ShuttleWindowChrome {
         }
     }
 
+    /// True when a live-pan window hangs off the outer screen edge (right on
+    /// the right half, left on the left half) and should slide in in front.
+    static func hangsOffOuterEdge(_ frame: NSRect, in viewport: NSRect) -> Bool {
+        switch normalizedDisplaySize(ShuttleTerminalController.shared.displaySize) {
+        case "left":
+            return frame.minX < viewport.minX - 1
+        case "right":
+            return frame.maxX > viewport.maxX + 1
+        default:
+            return false
+        }
+    }
+
     /// True when a window should be on-screen in half mode: it overlaps the
-    /// visible half and does not spill into the other half. Overflow stays
-    /// hidden until a swipe brings it in from the outer edge.
+    /// visible half and does not spill into the other half. Overflow that
+    /// hangs off the outer edge stays hidden until a swipe brings it in;
+    /// showing it lets AppKit clamp the frame onto columns 1–2 and steal hover.
     static func carouselShows(_ frame: NSRect, in viewport: NSRect) -> Bool {
         let overlaps = frame.maxX > viewport.minX + 1 && frame.minX < viewport.maxX - 1
-        return overlaps && !frameCrossesInnerEdge(frame, viewport: viewport)
+        guard overlaps, !frameCrossesInnerEdge(frame, viewport: viewport) else { return false }
+        return !hangsOffOuterEdge(frame, in: viewport)
+    }
+
+    /// Parked overflow must enter this far before it is ordered in. Tiny
+    /// diagonal pans otherwise flash the outer column on the half.
+    static func shouldRevealFromOuterEdge(_ frame: NSRect, in viewport: NSRect) -> Bool {
+        guard hangsOffOuterEdge(frame, in: viewport) else { return true }
+        return overlapWidth(frame, in: viewport) >= outerRevealOverlap
+    }
+
+    /// How far a window has slid past the inner edge, 0...1. Used to fade
+    /// and scale the leaving column.
+    static func innerExitProgress(_ frame: NSRect, in viewport: NSRect) -> CGFloat {
+        let span = max(frame.width, 1)
+        switch normalizedDisplaySize(ShuttleTerminalController.shared.displaySize) {
+        case "left":
+            return min(max((frame.maxX - viewport.maxX) / span, 0), 1)
+        case "right":
+            return min(max((viewport.minX - frame.minX) / span, 0), 1)
+        default:
+            return 0
+        }
+    }
+
+    /// Live-pan placement. Windows that still fit in the half keep their
+    /// panned frame (incoming columns may hang off the outer screen edge).
+    /// A column that would cross the inner edge stays pinned in the half,
+    /// fades, and scales down so it recedes behind the rest.
+    static func panExitPlacement(_ frame: NSRect, in viewport: NSRect) -> (frame: NSRect, fade: CGFloat, scale: CGFloat)? {
+        let overlaps = frame.maxX > viewport.minX + 1 && frame.minX < viewport.maxX - 1
+        let progress = innerExitProgress(frame, in: viewport)
+        if progress >= 0.96 { return nil }
+        let recedePoints = progress * max(frame.width, 1)
+        if recedePoints <= panRecedeSlop {
+            guard overlaps else { return nil }
+            return (frame, 1, 1)
+        }
+        var pinned = frame
+        switch normalizedDisplaySize(ShuttleTerminalController.shared.displaySize) {
+        case "left":
+            pinned.origin.x = viewport.maxX - frame.width
+        case "right":
+            pinned.origin.x = viewport.minX
+        default:
+            break
+        }
+        let fade = max(0, 1 - progress)
+        let scale = max(0.72, 1 - 0.28 * progress)
+        return (pinned, fade, scale)
+    }
+
+    static func overlapWidth(_ frame: NSRect, in viewport: NSRect) -> CGFloat {
+        let overlap = frame.intersection(viewport)
+        if overlap.isNull || overlap.width <= 0 { return 0 }
+        return overlap.width
+    }
+
+    static func setPanFrame(_ window: NSWindow, _ frame: NSRect, fade _: CGFloat) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            // Keep alpha at 1. A faded window composites above opaque siblings,
+            // so column 1 would paint on top of column 2 during a swipe.
+            window.alphaValue = 1
+        }
+        setFrameWithoutImplicitAnimation(window, frame)
+    }
+
+    static func applyPanVisuals(_ window: NSWindow, fade: CGFloat, scale: CGFloat) {
+        let fading = fade < 0.995
+        let shrinking = scale < 0.995
+        if !fading && !shrinking {
+            resetPanVisuals(window)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            window.alphaValue = 1
+            // Keep the window opaque. `isOpaque = false` plus empty TUI cells
+            // lets windowNumber(at:) and hover-focus punch through to the
+            // terminal behind, so leftover text shows and ⌘R/scroll miss.
+            // Fade the holder layer; window alpha would lift this column over
+            // the one sliding in front of it.
+            window.isOpaque = true
+            window.hasShadow = !shrinking && fade > 0.4
+        }
+        guard let holder = panHolder(in: window) else { return }
+        holder.wantsLayer = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        holder.layer?.opacity = Float(max(0, min(1, fade)))
+        if shrinking {
+            let frame = holder.frame
+            holder.layer?.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            holder.layer?.position = CGPoint(x: frame.midX, y: frame.midY)
+            holder.layer?.transform = CATransform3DMakeScale(scale, scale, 1)
+        } else {
+            holder.layer?.transform = CATransform3DIdentity
+            holder.layer?.anchorPoint = CGPoint(x: 0, y: 0)
+            holder.layer?.position = CGPoint(x: holder.frame.minX, y: holder.frame.minY)
+        }
+        CATransaction.commit()
+    }
+
+    static func resetPanVisuals(_ window: NSWindow) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            window.alphaValue = 1
+            window.isOpaque = true
+            window.hasShadow = true
+        }
+        resetPanHolder(in: window)
+        if let view = window.contentView {
+            resetLayerGeometry(view)
+        }
+    }
+
+    private static func panHolder(in window: NSWindow) -> NSView? {
+        window.contentView?.subviews.first(where: { $0 is TerminalHolderView })
+    }
+
+    private static func resetPanHolder(in window: NSWindow) {
+        if let holder = panHolder(in: window) {
+            resetLayerGeometry(holder)
+        }
+    }
+
+    private static func resetLayerGeometry(_ view: NSView) {
+        guard view.layer != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        view.layer?.transform = CATransform3DIdentity
+        view.layer?.anchorPoint = CGPoint(x: 0, y: 0)
+        view.layer?.position = CGPoint(x: view.frame.minX, y: view.frame.minY)
+        view.layer?.opacity = 1
+        CATransaction.commit()
+    }
+
+    static func resetPanFade(_ window: NSWindow) {
+        resetPanVisuals(window)
     }
 
     @discardableResult
     static func constrain(_ window: NSWindow, magnetic: Bool) -> Bool {
-        let vis = workspace(for: window)
+        // Half mode: clamp to the full-width layout strip, not the visible
+        // half. Clamping to the half pulls overflow columns onto the two
+        // on-screen ones, so hover only hits those two.
+        let vis = usesHalfDisplay ? layoutBounds(for: window) : workspace(for: window)
         let fitted = fittedFrame(window.frame, into: vis, minSize: window.minSize, magnetic: magnetic)
         guard fitted != window.frame else { return false }
         window.setFrame(fitted, display: true, animate: false)
@@ -2404,6 +3228,8 @@ enum ShuttleWindowChrome {
 
 private final class TerminalHolderView: NSView {
     var onLayout: (() -> Void)?
+    override var isOpaque: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
 
     override func layout() {
         super.layout()
@@ -2414,6 +3240,8 @@ private final class TerminalHolderView: NSView {
 final class HoverContentView: NSView {
     weak var session: ShuttleTerminalSession?
     private let titlebarChromeHeight: CGFloat = 30
+    override var isOpaque: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -2575,5 +3403,75 @@ private final class TitlebarOverlayView: NSView {
             }
         }
         return nil
+    }
+}
+
+private final class ModeToastView: NSView {
+    private let stateLabel = NSTextField(labelWithString: "")
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let detailLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        appearance = NSAppearance(named: .darkAqua)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.95).cgColor
+        layer?.cornerRadius = 14
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 2
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+
+        func style(_ field: NSTextField, size: CGFloat, weight: NSFont.Weight, color: NSColor) {
+            field.font = NSFont.systemFont(ofSize: size, weight: weight)
+            field.textColor = color
+            field.alignment = .center
+            field.drawsBackground = false
+            field.isBezeled = false
+            field.isEditable = false
+            field.isSelectable = false
+            field.translatesAutoresizingMaskIntoConstraints = false
+        }
+        style(stateLabel, size: 28, weight: .heavy, color: .white)
+        style(titleLabel, size: 14, weight: .semibold, color: .white)
+        style(detailLabel, size: 12, weight: .regular, color: NSColor.white.withAlphaComponent(0.8))
+
+        addSubview(stateLabel)
+        addSubview(titleLabel)
+        addSubview(detailLabel)
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 280),
+            stateLabel.topAnchor.constraint(equalTo: topAnchor, constant: 16),
+            stateLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
+            stateLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
+            titleLabel.topAnchor.constraint(equalTo: stateLabel.bottomAnchor, constant: 4),
+            titleLabel.leadingAnchor.constraint(equalTo: stateLabel.leadingAnchor),
+            titleLabel.trailingAnchor.constraint(equalTo: stateLabel.trailingAnchor),
+            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
+            detailLabel.leadingAnchor.constraint(equalTo: stateLabel.leadingAnchor),
+            detailLabel.trailingAnchor.constraint(equalTo: stateLabel.trailingAnchor),
+            detailLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func setOn(_ on: Bool) {
+        stateLabel.stringValue = on ? "ON" : "OFF"
+        stateLabel.textColor = .white
+        titleLabel.stringValue = on ? "Mouse reporting is on" : "Mouse reporting is off"
+        detailLabel.stringValue = on
+            ? "Clicks and scroll go to Grok Build"
+            : "Clicks select text · scroll the terminal"
+        layer?.backgroundColor = on
+            ? NSColor(calibratedRed: 0.10, green: 0.38, blue: 0.20, alpha: 0.96).cgColor
+            : NSColor(calibratedRed: 0.52, green: 0.10, blue: 0.12, alpha: 0.96).cgColor
+        layer?.borderColor = on
+            ? NSColor(calibratedRed: 0.45, green: 0.92, blue: 0.55, alpha: 0.9).cgColor
+            : NSColor(calibratedRed: 1, green: 0.55, blue: 0.50, alpha: 0.9).cgColor
+        needsDisplay = true
     }
 }

@@ -365,8 +365,13 @@ public class LocalProcess {
     func processTerminated ()
     {
         var n: Int32 = 0
-        waitpid (shellPid, &n, WNOHANG)
-        delegate?.processTerminated(self, exitCode: n)
+        // The DispatchSource already observed NOTE_EXIT, so the child is a
+        // zombie. Blocking waitpid reaps it. WNOHANG can return 0 if we race
+        // the kernel, which the host then treats as a clean exit 0 and skips
+        // SSH reconnect (broken pipe).
+        let pid = waitpid(shellPid, &n, 0)
+        let status: Int32? = pid > 0 ? n : nil
+        delegate?.processTerminated(self, exitCode: status)
         childStopped()
     }
 

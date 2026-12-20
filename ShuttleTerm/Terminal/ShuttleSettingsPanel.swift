@@ -21,12 +21,22 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
     private var fontPopup: NSPopUpButton!
     private var alignGridPopup: NSPopUpButton!
     private var displaySizePopup: NSPopUpButton!
+    private var tabControl: NSSegmentedControl!
+    private var settingsPane: NSView!
+    private var hostsPane: NSView!
     private var hostTable: NSTableView!
     private var hostPlaceholder: NSTextField!
     private var minusButton: NSButton!
     private var selectedPath: [Int]?
+    private var draggingSourcePath: [Int]?
+    private var allRows: [HostListRow] = []
     private var rows: [HostListRow] = []
+    private var collapsedGroupKeys = Set(UserDefaults.standard.stringArray(forKey: "ShuttleTerm.collapsedHostGroups") ?? [])
     private var editor: HostEditorSheet?
+    private static let hostRowPasteboardType = NSPasteboard.PasteboardType("shuttleterm.host-row")
+    private static let collapsedGroupsDefaultsKey = "ShuttleTerm.collapsedHostGroups"
+    private static let settingsWindowWidth: CGFloat = 440
+    private static let settingsPaneInset: CGFloat = 12
 
     @objc static func migrateConfigIfNeeded() {
         _ = ShuttleHostStore.loadJSON()
@@ -35,6 +45,10 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
     /// Above ShuttleTerm windows while this app is active; `.normal` when
     /// another app is in front so Settings does not cover Chrome, Calendar, …
     private static let activeLevel: NSWindow.Level = .modalPanel
+
+    func owns(_ candidate: NSWindow) -> Bool {
+        candidate === window || (editor?.owns(candidate) ?? false)
+    }
 
     @objc func bringToFrontIfOpen() {
         guard let window, window.isVisible else { return }
@@ -66,6 +80,7 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
         }
         loadFromJSON()
         reloadHostList()
+        fitWindowToContent()
         guard let window else { return }
         ShuttleTerminalController.shared.activateApplication()
         window.collectionBehavior = [.managed, .fullScreenAuxiliary]
@@ -87,7 +102,7 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
 
     private func buildWindow() {
         let panel = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 770),
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 420),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -110,13 +125,63 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
             object: nil
         )
 
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 12
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 22, bottom: 20, right: 22)
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        tabControl = NSSegmentedControl(
+            labels: ["Settings", "Hosts"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(tabChanged(_:))
+        )
+        tabControl.segmentStyle = .rounded
+        tabControl.segmentDistribution = .fillEqually
+        tabControl.selectedSegment = 0
+        tabControl.translatesAutoresizingMaskIntoConstraints = false
+        tabControl.setContentHuggingPriority(.required, for: .horizontal)
+        tabControl.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        tabControl.widthAnchor.constraint(equalToConstant: 220).isActive = true
 
+        // Full-width bar so the 220pt control stays centered. Vertical
+        // NSStackView ignores `.width` alignment (falls back to centerX), so
+        // the bar and panes get explicit leading/trailing pins instead.
+        let tabBar = NSView()
+        tabBar.translatesAutoresizingMaskIntoConstraints = false
+        tabBar.addSubview(tabControl)
+        NSLayoutConstraint.activate([
+            tabBar.heightAnchor.constraint(equalToConstant: 24),
+            tabControl.centerXAnchor.constraint(equalTo: tabBar.centerXAnchor),
+            tabControl.centerYAnchor.constraint(equalTo: tabBar.centerYAnchor)
+        ])
+
+        settingsPane = buildSettingsPane()
+        hostsPane = buildHostsPane()
+        hostsPane.isHidden = true
+
+        let root = NSStackView(views: [tabBar, settingsPane, hostsPane])
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.distribution = .fill
+        root.spacing = 12
+        root.edgeInsets = NSEdgeInsets(top: 12, left: 0, bottom: 0, right: 0)
+        root.translatesAutoresizingMaskIntoConstraints = false
+
+        panel.contentView?.addSubview(root)
+        if let content = panel.contentView {
+            NSLayoutConstraint.activate([
+                root.topAnchor.constraint(equalTo: content.topAnchor),
+                root.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                root.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                root.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+                root.widthAnchor.constraint(equalToConstant: Self.settingsWindowWidth),
+                tabBar.widthAnchor.constraint(equalTo: root.widthAnchor),
+                settingsPane.widthAnchor.constraint(equalTo: root.widthAnchor),
+                hostsPane.widthAnchor.constraint(equalTo: root.widthAnchor)
+            ])
+        }
+        window = panel
+        fitWindowToContent()
+        panel.center()
+    }
+
+    private func buildSettingsPane() -> NSView {
         launchCheckbox = checkbox("Launch at login", #selector(changed))
         titlebarCheckbox = checkbox("Hide title bar until hover", #selector(changed))
         focusCheckbox = checkbox("Focus window on hover", #selector(changed))
@@ -129,29 +194,54 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
         alignGridPopup = popup(["5 × 4", "4 × 3"], #selector(changed))
         displaySizePopup = popup(["Full", "Left half", "Right half"], #selector(changed))
 
-        stack.addArrangedSubview(launchCheckbox)
-        stack.addArrangedSubview(titlebarCheckbox)
-        stack.addArrangedSubview(focusCheckbox)
-        stack.addArrangedSubview(reconnectCheckbox)
-        stack.addArrangedSubview(restoreCheckbox)
-        stack.addArrangedSubview(lockCheckbox)
         let lockHint = NSTextField(wrappingLabelWithString: "After the Mac sleeps or the screen locks, Touch ID or your Mac password is required before windows are shown again.")
         lockHint.textColor = .secondaryLabelColor
         lockHint.font = NSFont.systemFont(ofSize: 11)
-        stack.addArrangedSubview(lockHint)
-        stack.addArrangedSubview(labeled("Default theme", themePopup))
-        stack.addArrangedSubview(labeled("Default font", fontPopup))
-        stack.addArrangedSubview(labeled("Align grid", alignGridPopup))
-        stack.addArrangedSubview(labeled("App display size", displaySizePopup))
+        lockHint.maximumNumberOfLines = 0
+        lockHint.lineBreakMode = .byWordWrapping
+        lockHint.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        lockHint.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        let hostsHeader = NSTextField(labelWithString: "Hosts")
-        hostsHeader.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        stack.addArrangedSubview(hostsHeader)
+        let labeledRows = [
+            labeled("Default theme", themePopup),
+            labeled("Default font", fontPopup),
+            labeled("Align grid", alignGridPopup),
+            labeled("App display size", displaySizePopup)
+        ]
+        let stack = NSStackView(views: [
+            launchCheckbox,
+            titlebarCheckbox,
+            focusCheckbox,
+            reconnectCheckbox,
+            restoreCheckbox,
+            lockCheckbox,
+            lockHint
+        ] + labeledRows)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.distribution = .fill
+        stack.spacing = 10
+        // 12pt from the window edge to the checkbox box and to the popup-row
+        // labels. Extra NSButton/safe-area insets used to push that out to ~20.
+        let leftPad = Self.settingsPaneInset
+        let rightPad = Self.settingsPaneInset
+        let innerWidth = Self.settingsWindowWidth - leftPad - rightPad
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: leftPad, bottom: 14, right: rightPad)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        lockHint.translatesAutoresizingMaskIntoConstraints = false
+        lockHint.preferredMaxLayoutWidth = innerWidth
+        pinToInnerWidth(lockHint, in: stack)
+        for row in labeledRows {
+            pinToInnerWidth(row, in: stack)
+        }
+        return stack
+    }
 
-        let hostsHint = NSTextField(wrappingLabelWithString: "Click a host to edit it. Assign a group in the host editor to split the menubar list. The switch opens a host at startup.")
+    private func buildHostsPane() -> NSView {
+        let hostsHint = NSTextField(wrappingLabelWithString: "Click a host to select it. Use the icons to edit, delete, or drag to reorder. The switch opens a host at startup.")
         hostsHint.textColor = .secondaryLabelColor
         hostsHint.font = NSFont.systemFont(ofSize: 11)
-        stack.addArrangedSubview(hostsHint)
+        hostsHint.preferredMaxLayoutWidth = 408
 
         let listBox = NSView()
         listBox.wantsLayer = true
@@ -169,20 +259,25 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("host"))
         column.resizingMask = .autoresizingMask
-        hostTable = NSTableView()
+        hostTable = HostTableView()
         hostTable.headerView = nil
         hostTable.rowHeight = 48
         hostTable.allowsEmptySelection = true
         hostTable.allowsMultipleSelection = false
         hostTable.backgroundColor = .controlBackgroundColor
         hostTable.selectionHighlightStyle = .regular
+        hostTable.style = .plain
+        hostTable.intercellSpacing = NSSize(width: 0, height: 1)
         hostTable.addTableColumn(column)
         hostTable.delegate = self
         hostTable.dataSource = self
         hostTable.target = self
-        hostTable.action = #selector(hostClicked)
-        hostTable.doubleAction = #selector(hostClicked)
+        hostTable.doubleAction = #selector(hostDoubleClicked)
         hostTable.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        hostTable.registerForDraggedTypes([Self.hostRowPasteboardType])
+        hostTable.setDraggingSourceOperationMask(.move, forLocal: true)
+        hostTable.draggingDestinationFeedbackStyle = .regular
+        hostTable.verticalMotionCanBeginDrag = true
 
         let scroll = NSScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -196,8 +291,7 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
         listBox.addSubview(hostPlaceholder)
 
         NSLayoutConstraint.activate([
-            listBox.heightAnchor.constraint(equalToConstant: 220),
-            listBox.widthAnchor.constraint(greaterThanOrEqualToConstant: 400),
+            listBox.heightAnchor.constraint(equalToConstant: 268),
             scroll.topAnchor.constraint(equalTo: listBox.topAnchor),
             scroll.bottomAnchor.constraint(equalTo: listBox.bottomAnchor),
             scroll.leadingAnchor.constraint(equalTo: listBox.leadingAnchor),
@@ -205,12 +299,11 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
             hostPlaceholder.centerXAnchor.constraint(equalTo: listBox.centerXAnchor),
             hostPlaceholder.centerYAnchor.constraint(equalTo: listBox.centerYAnchor)
         ])
-        stack.addArrangedSubview(listBox)
-        listBox.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -44).isActive = true
 
         let plusMinus = NSStackView()
         plusMinus.orientation = .horizontal
         plusMinus.spacing = 1
+        plusMinus.alignment = .centerY
         let plus = NSButton(image: NSImage(named: NSImage.addTemplateName)!, target: self, action: #selector(addHost))
         minusButton = NSButton(image: NSImage(named: NSImage.removeTemplateName)!, target: self, action: #selector(removeHost))
         for button in [plus, minusButton!] {
@@ -224,31 +317,57 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
         plusMinus.addArrangedSubview(minusButton)
         let spacer = NSView()
         spacer.translatesAutoresizingMaskIntoConstraints = false
-        spacer.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         plusMinus.addArrangedSubview(spacer)
         let addGroup = NSButton(title: "Add Group", target: self, action: #selector(addGroupClicked))
         addGroup.bezelStyle = .rounded
         addGroup.font = NSFont.systemFont(ofSize: 12)
         addGroup.controlSize = .small
         plusMinus.addArrangedSubview(addGroup)
-        stack.addArrangedSubview(plusMinus)
 
-        panel.contentView?.addSubview(stack)
-        if let content = panel.contentView {
-            NSLayoutConstraint.activate([
-                stack.topAnchor.constraint(equalTo: content.topAnchor),
-                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                stack.bottomAnchor.constraint(equalTo: content.bottomAnchor)
-            ])
-        }
-        panel.center()
-        window = panel
+        let stack = NSStackView(views: [hostsHint, listBox, plusMinus])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.distribution = .fill
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 14, right: 16)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        hostsHint.maximumNumberOfLines = 0
+        hostsHint.lineBreakMode = .byWordWrapping
+        hostsHint.preferredMaxLayoutWidth = Self.settingsWindowWidth - 32
+        pinToInnerWidth(hostsHint, in: stack)
+        pinToInnerWidth(listBox, in: stack)
+        pinToInnerWidth(plusMinus, in: stack)
+        return stack
+    }
+
+    @objc private func tabChanged(_ sender: NSSegmentedControl) {
+        let hosts = sender.selectedSegment == 1
+        settingsPane.isHidden = hosts
+        hostsPane.isHidden = !hosts
+        fitWindowToContent()
+    }
+
+    private func fitWindowToContent() {
+        guard let window, let content = window.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        var size = content.fittingSize
+        size.width = Self.settingsWindowWidth
+        let oldFrame = window.frame
+        window.setContentSize(size)
+        var frame = window.frame
+        frame.origin.y = oldFrame.maxY - frame.height
+        window.setFrame(frame, display: true)
     }
 
     private func checkbox(_ title: String, _ action: Selector) -> NSButton {
-        let button = NSButton(checkboxWithTitle: title, target: self, action: action)
+        let button = FlushCheckbox(checkboxWithTitle: title, target: self, action: action)
         button.font = NSFont.systemFont(ofSize: 13)
+        button.alignment = .left
+        button.imagePosition = .imageLeft
+        button.imageHugsTitle = true
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
         return button
     }
 
@@ -258,19 +377,30 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
         popup.target = self
         popup.action = action
         popup.font = NSFont.systemFont(ofSize: 13)
+        popup.setContentHuggingPriority(.required, for: .horizontal)
+        popup.setContentCompressionResistancePriority(.required, for: .horizontal)
         return popup
     }
 
     private func labeled(_ title: String, _ control: NSView) -> NSView {
         let label = NSTextField(labelWithString: title)
         label.font = NSFont.systemFont(ofSize: 13)
-        label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let row = NSStackView(views: [label, control])
         row.orientation = .horizontal
         row.spacing = 10
         row.alignment = .centerY
-        control.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+        row.distribution = .fill
         return row
+    }
+
+    /// Vertical NSStackView ignores `.width` alignment, so arranged views must
+    /// be pinned to the inner width or they sit in the center and clip.
+    private func pinToInnerWidth(_ view: NSView, in stack: NSStackView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        let inset = stack.edgeInsets.left + stack.edgeInsets.right
+        view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -inset).isActive = true
     }
 
     @objc private func changed(_ sender: Any?) {
@@ -351,28 +481,35 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
         sheet.show(over: parent)
     }
 
-    @objc private func hostClicked() {
+    @objc private func hostDoubleClicked() {
         let row = hostTable.clickedRow
         guard row >= 0, row < rows.count else { return }
         switch rows[row] {
-        case .group(let name, let path, _):
+        case .group(let name, let path, _, _):
             selectedPath = path
             minusButton.isEnabled = true
-            if NSApp.currentEvent?.clickCount ?? 0 >= 2 {
-                renameGroup(named: name, path: path)
-            }
+            renameGroup(named: name, path: path)
         case .host(let leaf):
-            if let event = NSApp.currentEvent {
-                let point = hostTable.convert(event.locationInWindow, from: nil)
-                let rect = hostTable.rect(ofRow: row)
-                if point.x > rect.maxX - 52 {
-                    return
-                }
-            }
             selectedPath = leaf.path
             minusButton.isEnabled = true
             openEditor(leaf: leaf, isNew: false)
         }
+    }
+
+    private func editHost(_ leaf: ShuttleHostLeaf) {
+        selectedPath = leaf.path
+        minusButton.isEnabled = true
+        if let index = rows.firstIndex(where: { $0.path == leaf.path }) {
+            hostTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        }
+        openEditor(leaf: leaf, isNew: false)
+    }
+
+    private func deleteItem(at path: [Int]) {
+        ShuttleHostStore.remove(at: path)
+        selectedPath = nil
+        reloadHostList()
+        (NSApp.delegate as? AppDelegate)?.reloadFromJSON()
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
@@ -381,14 +518,27 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         switch rows[row] {
-        case .group(let name, _, let indent):
-            return GroupRowView(name: name, indent: indent)
+        case .group(let name, _, let indent, let key):
+            return GroupRowView(
+                name: name,
+                indent: indent,
+                collapsed: collapsedGroupKeys.contains(key),
+                onToggle: { [weak self] in
+                    self?.toggleGroup(key: key)
+                }
+            )
         case .host(let leaf):
             let cell = HostRowView(leaf: leaf, indent: max(0, leaf.path.count - 1))
             cell.onToggleStartup = { [weak self] on in
                 ShuttleHostStore.setStartup(on, at: leaf.path)
                 self?.reloadHostList()
                 (NSApp.delegate as? AppDelegate)?.reloadFromJSON()
+            }
+            cell.onEdit = { [weak self] in
+                self?.editHost(leaf)
+            }
+            cell.onDelete = { [weak self] in
+                self?.deleteItem(at: leaf.path)
             }
             return cell
         }
@@ -397,6 +547,114 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         if case .group = rows[row] { return 28 }
         return 48
+    }
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard row >= 0, row < rows.count else { return nil }
+        let item = NSPasteboardItem()
+        if let data = try? JSONEncoder().encode(rows[row].path) {
+            item.setData(data, forType: Self.hostRowPasteboardType)
+        }
+        return item
+    }
+
+    func tableView(
+        _ tableView: NSTableView,
+        draggingSession session: NSDraggingSession,
+        willBeginAt screenPoint: NSPoint,
+        forRowIndexes rowIndexes: IndexSet
+    ) {
+        if let row = rowIndexes.first, row >= 0, row < rows.count {
+            draggingSourcePath = rows[row].path
+        }
+    }
+
+    func tableView(
+        _ tableView: NSTableView,
+        draggingSession session: NSDraggingSession,
+        endedAt screenPoint: NSPoint,
+        operation: NSDragOperation
+    ) {
+        draggingSourcePath = nil
+    }
+
+    func tableView(
+        _ tableView: NSTableView,
+        validateDrop info: NSDraggingInfo,
+        proposedRow row: Int,
+        proposedDropOperation dropOperation: NSTableView.DropOperation
+    ) -> NSDragOperation {
+        guard let sourcePath = draggingSourcePath ?? pathFromPasteboard(info.draggingPasteboard) else {
+            return []
+        }
+        var dropRow = row
+        if dropOperation == .on {
+            if row >= 0, row < tableView.numberOfRows {
+                let rowRect = tableView.rect(ofRow: row)
+                let dragY = tableView.convert(info.draggingLocation, from: nil).y
+                dropRow = dragY < rowRect.midY ? row : min(row + 1, tableView.numberOfRows)
+            }
+        } else if dropOperation != .above {
+            return []
+        }
+        let parent = Array(sourcePath.dropLast())
+        guard siblingInsertIndex(forDropAt: dropRow, parent: parent) != nil else { return [] }
+        if dropOperation != .above || dropRow != row {
+            tableView.setDropRow(dropRow, dropOperation: .above)
+        }
+        return .move
+    }
+
+    func tableView(
+        _ tableView: NSTableView,
+        acceptDrop info: NSDraggingInfo,
+        row: Int,
+        dropOperation: NSTableView.DropOperation
+    ) -> Bool {
+        guard dropOperation == .above || dropOperation == .on else { return false }
+        guard let sourcePath = draggingSourcePath ?? pathFromPasteboard(info.draggingPasteboard) else {
+            return false
+        }
+        let parent = Array(sourcePath.dropLast())
+        guard let insertIndex = siblingInsertIndex(forDropAt: row, parent: parent) else { return false }
+        guard let newPath = ShuttleHostStore.move(from: sourcePath, toInsertIndex: insertIndex) else {
+            return false
+        }
+        selectedPath = newPath
+        reloadHostList()
+        (NSApp.delegate as? AppDelegate)?.reloadFromJSON()
+        return true
+    }
+
+    private func pathFromPasteboard(_ pasteboard: NSPasteboard) -> [Int]? {
+        guard let data = pasteboard.data(forType: Self.hostRowPasteboardType) else { return nil }
+        return try? JSONDecoder().decode([Int].self, from: data)
+    }
+
+    /// Drop rows that keep the item among its siblings, including after the last sibling.
+    private func siblingInsertIndex(forDropAt tableRow: Int, parent: [Int]) -> Int? {
+        var spans: [(row: Int, length: Int)] = []
+        var index = 0
+        while index < rows.count {
+            let path = rows[index].path
+            if Array(path.dropLast()) == parent {
+                let next = (index + 1..<rows.count).first { other in
+                    !rows[other].path.starts(with: path)
+                } ?? rows.count
+                spans.append((row: index, length: next - index))
+                index = next
+            } else {
+                index += 1
+            }
+        }
+        guard !spans.isEmpty else { return nil }
+        if tableRow == spans[spans.count - 1].row + spans[spans.count - 1].length {
+            return spans.count
+        }
+        if let match = spans.firstIndex(where: { $0.row == tableRow }) {
+            return match
+        }
+        return nil
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -412,12 +670,25 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
 
     private func reloadHostList() {
         let keep = selectedPath
-        rows = ShuttleHostStore.rows()
-        hostPlaceholder.isHidden = !rows.isEmpty
+        let scrollOrigin = hostTable.enclosingScrollView?.contentView.bounds.origin
+        allRows = ShuttleHostStore.rows()
+        rows = visibleHostRows(from: allRows)
+        hostPlaceholder.isHidden = !allRows.isEmpty
         hostTable.reloadData()
         hostTable.sizeLastColumnToFit()
-        if let keep, let index = rows.firstIndex(where: { $0.path == keep }) {
-            selectedPath = keep
+        if let scrollOrigin, let clip = hostTable.enclosingScrollView?.contentView {
+            clip.scroll(to: scrollOrigin)
+        }
+        let selectPath = keep.flatMap { path -> [Int]? in
+            if rows.contains(where: { $0.path == path }) { return path }
+            for length in stride(from: path.count - 1, through: 1, by: -1) {
+                let prefix = Array(path.prefix(length))
+                if rows.contains(where: { $0.path == prefix }) { return prefix }
+            }
+            return nil
+        }
+        if let selectPath, let index = rows.firstIndex(where: { $0.path == selectPath }) {
+            selectedPath = selectPath
             hostTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             minusButton.isEnabled = true
         } else {
@@ -426,11 +697,62 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
         }
     }
 
+    private func visibleHostRows(from all: [HostListRow]) -> [HostListRow] {
+        var hiddenPrefixes: [[Int]] = []
+        var visible: [HostListRow] = []
+        for row in all {
+            if hiddenPrefixes.contains(where: { prefix in
+                row.path.starts(with: prefix) && row.path.count > prefix.count
+            }) {
+                continue
+            }
+            visible.append(row)
+            if case .group(_, let path, _, let key) = row, collapsedGroupKeys.contains(key) {
+                hiddenPrefixes.append(path)
+            }
+        }
+        return visible
+    }
+
+    private func toggleGroup(key: String) {
+        if collapsedGroupKeys.contains(key) {
+            collapsedGroupKeys.remove(key)
+        } else {
+            collapsedGroupKeys.insert(key)
+        }
+        persistCollapsedGroups()
+        if let match = allRows.first(where: { $0.groupKey == key }) {
+            selectedPath = match.path
+        }
+        reloadHostList()
+    }
+
+    private func persistCollapsedGroups() {
+        UserDefaults.standard.set(Array(collapsedGroupKeys), forKey: Self.collapsedGroupsDefaultsKey)
+    }
+
+    private func rewriteCollapsedKeys(from oldKey: String, newName: String) {
+        let separator = "\u{1f}"
+        var parts = oldKey.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty else { return }
+        parts[parts.count - 1] = newName
+        let newKey = parts.joined(separator: separator)
+        collapsedGroupKeys = Set(collapsedGroupKeys.map { key in
+            if key == oldKey { return newKey }
+            let prefix = oldKey + separator
+            if key.hasPrefix(prefix) {
+                return newKey + String(key.dropFirst(oldKey.count))
+            }
+            return key
+        })
+        persistCollapsedGroups()
+    }
+
     private func selectedGroupName() -> String {
         guard let path = selectedPath else { return "" }
         for row in rows {
             switch row {
-            case .group(let name, let groupPath, _) where groupPath == path:
+            case .group(let name, let groupPath, _, _) where groupPath == path:
                 return name
             case .host(let leaf) where leaf.path == path:
                 return leaf.group
@@ -445,7 +767,11 @@ final class ShuttleSettingsPanel: NSObject, NSTableViewDataSource, NSTableViewDe
         guard let name = promptForName(title: "Rename Group", info: "This updates the menubar submenu title.", value: current) else {
             return
         }
+        let oldKey = allRows.first(where: { $0.path == path })?.groupKey
         ShuttleHostStore.renameGroup(at: path, to: name)
+        if let oldKey {
+            rewriteCollapsedKeys(from: oldKey, newName: name)
+        }
         selectedPath = path
         reloadHostList()
         (NSApp.delegate as? AppDelegate)?.reloadFromJSON()
@@ -578,14 +904,19 @@ struct ShuttleHostLeaf {
 }
 
 enum HostListRow {
-    case group(name: String, path: [Int], indent: Int)
+    case group(name: String, path: [Int], indent: Int, key: String)
     case host(ShuttleHostLeaf)
 
     var path: [Int] {
         switch self {
-        case .group(_, let path, _): return path
+        case .group(_, let path, _, _): return path
         case .host(let leaf): return leaf.path
         }
+    }
+
+    var groupKey: String? {
+        if case .group(_, _, _, let key) = self { return key }
+        return nil
     }
 }
 
@@ -728,7 +1059,7 @@ enum ShuttleHostStore {
     static func rows() -> [HostListRow] {
         let json = loadJSON()
         var result: [HostListRow] = []
-        collectRows(from: hostsArray(json), path: [], group: "", indent: 0, into: &result)
+        collectRows(from: hostsArray(json), path: [], group: "", indent: 0, namePath: [], into: &result)
         return result
     }
 
@@ -760,14 +1091,23 @@ enum ShuttleHostStore {
         path: [Int],
         group: String,
         indent: Int,
+        namePath: [String],
         into result: inout [HostListRow]
     ) {
         for (index, item) in items.enumerated() {
             guard let dict = item as? NSMutableDictionary else { continue }
             let itemPath = path + [index]
             if let nested = groupArray(of: dict), let title = groupTitle(of: dict) {
-                result.append(.group(name: title, path: itemPath, indent: indent))
-                collectRows(from: nested, path: itemPath, group: title, indent: indent + 1, into: &result)
+                let key = (namePath + [title]).joined(separator: "\u{1f}")
+                result.append(.group(name: title, path: itemPath, indent: indent, key: key))
+                collectRows(
+                    from: nested,
+                    path: itemPath,
+                    group: title,
+                    indent: indent + 1,
+                    namePath: namePath + [title],
+                    into: &result
+                )
             } else {
                 var host = leaf(from: dict, path: itemPath)
                 host.group = group
@@ -886,6 +1226,36 @@ enum ShuttleHostStore {
         saveJSON(json)
     }
 
+    /// Reorder an item among its siblings. `insertIndex` is the sibling index
+    /// before removal (`count` means move to the end).
+    @discardableResult
+    static func move(from sourcePath: [Int], toInsertIndex insertIndex: Int) -> [Int]? {
+        guard let from = sourcePath.last, from >= 0 else { return nil }
+        if insertIndex == from || insertIndex == from + 1 {
+            return sourcePath
+        }
+        let json = loadJSON()
+        guard let array = parentArray(of: sourcePath, in: json), from < array.count else { return nil }
+        var dest = insertIndex
+        if dest > from { dest -= 1 }
+        let object = array[from]
+        array.removeObject(at: from)
+        dest = min(max(dest, 0), array.count)
+        array.insert(object, at: dest)
+        saveJSON(json)
+        return Array(sourcePath.dropLast()) + [dest]
+    }
+
+    private static func parentArray(of path: [Int], in json: NSMutableDictionary) -> NSMutableArray? {
+        guard !path.isEmpty else { return nil }
+        if path.count == 1 {
+            return hostsArray(json)
+        }
+        let parentPath = Array(path.dropLast())
+        guard let parent = dictionary(at: parentPath, in: json) else { return nil }
+        return groupArray(of: parent)
+    }
+
     private static func remove(at path: [Int], in json: NSMutableDictionary) {
         guard !path.isEmpty else { return }
         let hosts = hostsArray(json)
@@ -994,7 +1364,10 @@ enum ShuttleHostStore {
 }
 
 private final class GroupRowView: NSView {
-    init(name: String, indent: Int) {
+    var onToggle: (() -> Void)?
+
+    init(name: String, indent: Int, collapsed: Bool, onToggle: @escaping () -> Void) {
+        self.onToggle = onToggle
         super.init(frame: .zero)
         let label = NSTextField(labelWithString: name)
         label.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
@@ -1003,23 +1376,65 @@ private final class GroupRowView: NSView {
         label.isSelectable = false
         label.refusesFirstResponder = true
         label.translatesAutoresizingMaskIntoConstraints = false
+        let symbol = collapsed ? "chevron.right" : "chevron.down"
+        let tooltip = collapsed ? "Expand group" : "Collapse group"
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        let disclosure = NSButton(
+            image: image?.withSymbolConfiguration(config) ?? NSImage(),
+            target: self,
+            action: #selector(toggle)
+        )
+        disclosure.bezelStyle = .regularSquare
+        disclosure.isBordered = false
+        disclosure.imagePosition = .imageOnly
+        disclosure.toolTip = tooltip
+        disclosure.focusRingType = .none
+        disclosure.contentTintColor = .secondaryLabelColor
+        disclosure.translatesAutoresizingMaskIntoConstraints = false
+        let grip = HostRowView.makeGrip()
+        addSubview(disclosure)
         addSubview(label)
-        let inset = CGFloat(12 + indent * 16)
+        addSubview(grip)
+        let inset = CGFloat(6 + indent * 16)
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 28),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+            disclosure.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+            disclosure.centerYAnchor.constraint(equalTo: centerYAnchor),
+            disclosure.widthAnchor.constraint(equalToConstant: 16),
+            disclosure.heightAnchor.constraint(equalToConstant: 16),
+            label.leadingAnchor.constraint(equalTo: disclosure.trailingAnchor, constant: 2),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: grip.leadingAnchor, constant: -8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            grip.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            grip.centerYAnchor.constraint(equalTo: centerYAnchor),
+            grip.widthAnchor.constraint(equalToConstant: 16),
+            grip.heightAnchor.constraint(equalToConstant: 16)
         ])
     }
 
     required init?(coder: NSCoder) {
         return nil
     }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard bounds.contains(point) else { return nil }
+        let hit = super.hitTest(point)
+        if hit is NSButton {
+            return hit
+        }
+        return self
+    }
+
+    @objc private func toggle() {
+        onToggle?()
+    }
 }
 
 private final class HostRowView: NSView {
     var onToggleStartup: ((Bool) -> Void)?
+    var onEdit: (() -> Void)?
+    var onDelete: (() -> Void)?
 
     private let nameLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(labelWithString: "")
@@ -1051,21 +1466,43 @@ private final class HostRowView: NSView {
         startupSwitch.translatesAutoresizingMaskIntoConstraints = false
         startupSwitch.toolTip = "Open at startup"
 
+        let editButton = Self.iconButton(
+            symbol: "pencil",
+            tooltip: "Edit",
+            target: self,
+            action: #selector(editClicked)
+        )
+        let deleteButton = Self.iconButton(
+            symbol: "trash",
+            tooltip: "Delete",
+            target: self,
+            action: #selector(deleteClicked)
+        )
+        let grip = Self.makeGrip()
+
+        let actions = NSStackView(views: [startupSwitch, editButton, deleteButton, grip])
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 2
+        actions.translatesAutoresizingMaskIntoConstraints = false
+
         addSubview(nameLabel)
         addSubview(detailLabel)
-        addSubview(startupSwitch)
+        addSubview(actions)
 
-        let inset = CGFloat(12 + indent * 16)
+        let inset = CGFloat(6 + indent * 16)
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 48),
             nameLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
             nameLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: startupSwitch.leadingAnchor, constant: -8),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: actions.leadingAnchor, constant: -8),
             detailLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
             detailLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 2),
-            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: startupSwitch.leadingAnchor, constant: -8),
-            startupSwitch.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            startupSwitch.centerYAnchor.constraint(equalTo: centerYAnchor)
+            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: actions.leadingAnchor, constant: -8),
+            actions.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            actions.centerYAnchor.constraint(equalTo: centerYAnchor),
+            grip.widthAnchor.constraint(equalToConstant: 16),
+            grip.heightAnchor.constraint(equalToConstant: 16)
         ])
     }
 
@@ -1073,8 +1510,57 @@ private final class HostRowView: NSView {
         return nil
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard bounds.contains(point) else { return nil }
+        let hit = super.hitTest(point)
+        if hit is NSButton || hit is NSSwitch {
+            return hit
+        }
+        return self
+    }
+
+    static func makeGrip() -> NSImageView {
+        let grip = NSImageView()
+        let image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "Reorder")
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        grip.image = image?.withSymbolConfiguration(config)
+        grip.contentTintColor = .tertiaryLabelColor
+        grip.toolTip = "Drag to reorder"
+        grip.translatesAutoresizingMaskIntoConstraints = false
+        return grip
+    }
+
+    private static func iconButton(
+        symbol: String,
+        tooltip: String,
+        target: AnyObject,
+        action: Selector
+    ) -> NSButton {
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        let button = NSButton(image: image?.withSymbolConfiguration(config) ?? NSImage(), target: target, action: action)
+        button.bezelStyle = .regularSquare
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        button.toolTip = tooltip
+        button.focusRingType = .none
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.contentTintColor = .secondaryLabelColor
+        button.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        return button
+    }
+
     @objc private func toggled() {
         onToggleStartup?(startupSwitch.state == .on)
+    }
+
+    @objc private func editClicked() {
+        onEdit?()
+    }
+
+    @objc private func deleteClicked() {
+        onDelete?()
     }
 }
 
@@ -1244,6 +1730,62 @@ private final class GroupComboBox: NSComboBox {
     }
 }
 
+/// NSButton checkboxes report large alignmentRectInsets, so NSStackView
+/// adds extra left indent. Zero the insets; keep native on/off drawing.
+private final class FlushCheckbox: NSButton {
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
+
+    override func alignmentRect(forFrame frame: NSRect) -> NSRect { frame }
+
+    override func frame(forAlignmentRect alignmentRect: NSRect) -> NSRect { alignmentRect }
+}
+
+/// Host list autoscroll during a row drag. AppKit's default jumps many
+/// rows per mouse event; swallow it and step a couple of points at a time.
+private final class HostTableView: NSTableView {
+    private var lastAutoscrollAt: TimeInterval = 0
+    private let autoscrollInterval: TimeInterval = 0.22
+    private let autoscrollStep: CGFloat = 2
+
+    override func autoscroll(with event: NSEvent) -> Bool {
+        applySlowAutoscroll(windowPoint: event.locationInWindow)
+        return true
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let operation = super.draggingUpdated(sender)
+        applySlowAutoscroll(windowPoint: sender.draggingLocation)
+        return operation
+    }
+
+    private func applySlowAutoscroll(windowPoint: NSPoint) {
+        guard let scroll = enclosingScrollView else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastAutoscrollAt >= autoscrollInterval else { return }
+        let loc = convert(windowPoint, from: nil)
+        let vis = visibleRect
+        let margin: CGFloat = 36
+        var dy: CGFloat = 0
+        if loc.y < vis.minY + margin {
+            let t = min(1, max(0, (vis.minY + margin - loc.y) / margin))
+            dy = -autoscrollStep * (0.4 + 0.6 * t)
+        } else if loc.y > vis.maxY - margin {
+            let t = min(1, max(0, (loc.y - (vis.maxY - margin)) / margin))
+            dy = autoscrollStep * (0.4 + 0.6 * t)
+        }
+        guard abs(dy) >= 0.4 else { return }
+        lastAutoscrollAt = now
+        let clip = scroll.contentView
+        var origin = clip.bounds.origin
+        origin.y += dy
+        let doc = clip.documentRect
+        let maxY = max(doc.minY, doc.maxY - clip.bounds.height)
+        origin.y = min(max(origin.y, doc.minY), maxY)
+        clip.scroll(to: origin)
+        scroll.reflectScrolledClipView(clip)
+    }
+}
+
 private final class HostEditorSheet: NSObject, NSWindowDelegate {
     private var finished = false
     enum Result {
@@ -1273,6 +1815,10 @@ private final class HostEditorSheet: NSObject, NSWindowDelegate {
         self.completion = completion
         super.init()
         build()
+    }
+
+    func owns(_ candidate: NSWindow) -> Bool {
+        candidate === sheet
     }
 
     func applyLevel(_ level: NSWindow.Level) {

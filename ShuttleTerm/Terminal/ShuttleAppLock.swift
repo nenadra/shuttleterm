@@ -140,6 +140,7 @@ final class ShuttleAppLock: NSObject {
     }
 
     @objc private func macDidWake() {
+        ShuttleTerminalController.shared.refreshOpaqueCompositingAfterDisplayWake()
         if isLocked && isEnabled && NSApp.isActive && !macScreenLocked {
             promptUnlock()
         }
@@ -152,6 +153,7 @@ final class ShuttleAppLock: NSObject {
 
     @objc private func screenDidUnlock() {
         macScreenLocked = false
+        ShuttleTerminalController.shared.refreshOpaqueCompositingAfterDisplayWake()
         if isLocked && isEnabled && NSApp.isActive {
             promptUnlock()
         }
@@ -189,7 +191,6 @@ final class ShuttleAppLock: NSObject {
     private func applyLockedUI() {
         ShuttleSettingsPanel.shared.hideIfOpen()
         ShuttleAboutPanel.shared.hideIfOpen()
-        ShuttleAttention.shared.hideBannersForAppLock()
         ShuttleTerminalController.shared.applySessionAppLocks()
     }
 }

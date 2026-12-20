@@ -392,9 +392,9 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     {
         wantsLayer = true
         isBigSur = ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 11, minorVersion: 0, patchVersion: 0))
-        if isBigSur {
-            disableFullRedrawOnAnyChanges = true
-        }
+        // Partial RGBA8Uint redraws leave leftover glyphs in empty TUI cells
+        // (Grok Build thinking line / composer). Always redraw the full view.
+        disableFullRedrawOnAnyChanges = false
         if #available(macOS 14, *) {
             self.clipsToBounds = true
         }
@@ -1140,6 +1140,13 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     
     open func bufferActivated(source: Terminal) {
         updateScroller ()
+        // Switching to the alt screen (Grok, vim, less) fills the buffer with
+        // empty cells. Force a full paint so leftover glyphs from the primary
+        // buffer cannot sit in those cells until the TUI happens to dirty them.
+        // RGBA8Uint partial redraws also skip those holes — turn that off
+        // while the alt screen is up so every update wipes the view.
+        disableFullRedrawOnAnyChanges = false
+        setNeedsDisplay(bounds)
     }
     
     open func send(source: Terminal, data: ArraySlice<UInt8>) {
@@ -1225,8 +1232,9 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         // Starting with BigSur, it looks like even sending one pixel to be redrawn will trigger
         // a call to draw() for the whole surface
         if disableFullRedrawOnAnyChanges {
-            let layer = self.layer
             layer?.contentsFormat = .RGBA8Uint
+        } else {
+            layer?.contentsFormat = .RGBA16Float
         }
     }
     #if false
@@ -1399,20 +1407,34 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         // The first responder already receives `mouseMoved` through AppKit's normal
         // dispatch (because `acceptsMouseMovedEvents` is on), so only synthesize
         // delivery for a hovered view that is *not* the first responder; otherwise we
-        // would report the same move twice.
-        if window?.firstResponder === self { return }
+        // would report the same move twice. Skip that shortcut when the pointer
+        // has left this view: on macOS 26 the first responder still gets the
+        // event, but `mouseMoved` ignores it, and the view under the pointer
+        // must receive the fallback.
+        if window?.firstResponder === self, isPointerInsideView() { return }
         mouseMoved(with: event)
     }
 
-    private func shouldHandleWindowMouseMoved(_ event: NSEvent) -> Bool {
-        guard tracking != nil,
-              shouldTrackMouse(),
-              let window,
-              event.window === window else {
+    /// Screen-space hit test. `event.locationInWindow` is in `event.window`'s
+    /// coordinates; converting it with `from: nil` treats a sibling window's
+    /// point as ours, so a TUI in this window keeps reporting after the
+    /// pointer has moved to another terminal.
+    func isPointerInsideView() -> Bool {
+        guard let window, window.isVisible, !window.ignoresMouseEvents else {
             return false
         }
-        let point = convert(event.locationInWindow, from: nil)
-        return bounds.contains(point)
+        let inWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        return bounds.contains(convert(inWindow, from: nil))
+    }
+
+    private func shouldHandleWindowMouseMoved(_ event: NSEvent) -> Bool {
+        _ = event
+        guard tracking != nil, shouldTrackMouse() else {
+            return false
+        }
+        // Local monitors are app-wide. `event.window` is often the key window
+        // even when the pointer is over a sibling, so hit-test the pointer.
+        return isPointerInsideView()
     }
     
     func shouldTrackMouse () -> Bool
@@ -2933,13 +2955,17 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         lastSelectionDragPoint = nil
         let hit = calculateMouseHit(with: event).grid
         updateHoverLink(at: hit, commandOverride: commandActive || event.modifierFlags.contains(.command))
-        if !didSelectionDrag,
+        let reportsMouse = allowMouseReporting && !shiftBypassesMouseReporting(for: event)
+            && (terminal.mouseMode != .off || terminal.isDisplayBufferAlternate)
+        if !didSelectionDrag, !reportsMouse,
            let result = linkForClick(at: hit, hasCommandModifier: event.modifierFlags.contains(.command)) {
             terminalDelegate?.requestOpenLink(source: self, link: result.link, params: result.params)
             return
         }
-        if allowMouseReporting && !shiftBypassesMouseReporting(for: event) && terminal.mouseMode.sendButtonRelease() {
-            sharedMouseEvent(with: event)
+        if reportsMouse {
+            if terminal.mouseMode.sendButtonRelease() {
+                sharedMouseEvent(with: event)
+            }
             return
         }
 
@@ -3001,7 +3027,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
 
                 return
             }
-            if terminal.mouseMode != .off {
+            if terminal.mouseMode != .off || terminal.isDisplayBufferAlternate {
                 return
             }
         }
@@ -3133,14 +3159,14 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     }
     
     public override func mouseMoved(with event: NSEvent) {
-        if #available(macOS 26, *) {
-            // On macOS 26 movement arrives via `acceptsMouseMovedEvents`, which delivers
-            // to the first responder regardless of the pointer's location. Ignore moves
-            // outside our bounds so we do not report cells the pointer is not over.
-            let point = convert(event.locationInWindow, from: nil)
-            if !bounds.contains(point) { return }
-        }
-        let hit = calculateMouseHit(with: event)
+        // On macOS 26 `acceptsMouseMovedEvents` delivers movement to the first
+        // responder regardless of the pointer's location. A local monitor can
+        // also see every in-app move. Only report when the pointer is actually
+        // over this view, using screen coordinates so a sibling window's
+        // `locationInWindow` cannot map into our bounds.
+        guard isPointerInsideView(), let window else { return }
+        let point = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        let hit = calculateMouseHit(at: point)
         if commandActive {
             if let payload = getPayload(for: event) as? String {
                 previewUrl (payload: payload)
@@ -3149,7 +3175,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         }
         updateHoverLink(at: hit.grid)
         
-        if terminal.mouseMode.sendMotionEvent() {
+        if allowMouseReporting && !shiftBypassesMouseReporting(for: event) && terminal.mouseMode.sendMotionEvent() {
             let flags = encodeMouseEvent(with: event, overwriteRelease: true)
             // Report the viewport row, not the buffer-absolute row: with
             // scrollback present the absolute row is far outside the screen
@@ -3194,26 +3220,26 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         // Preserves the previous `deltaY == 0` early exit, restated against the
         // delta this method now reads. Without it a zero delta would fall into
         // the non-precise branch below and be turned into a spurious -1 line.
-        if event.scrollingDeltaY == 0 {
+        let precise = event.hasPreciseScrollingDeltas && event.scrollingDeltaY != 0
+        var verticalDelta = precise ? event.scrollingDeltaY : CGFloat(event.deltaY)
+        if verticalDelta == 0 {
+            verticalDelta = event.scrollingDeltaY
+        }
+        if verticalDelta == 0 {
             return
         }
         guard let cellHeight = cellDimension?.height, cellHeight > 0 else {
             return
         }
 
-        let reportsMouse = allowMouseReporting && !shiftBypassesMouseReporting(for: event) && terminal.mouseMode != .off
-
-        // Alternate Scroll Mode (DECSET 1007): while the alternate screen is
-        // active and the application is not tracking the mouse, the wheel is
-        // translated into cursor keys below. With the mode reset the wheel
-        // produces nothing at all — the alternate buffer has no scrollback to
-        // move either. Decided here, before the accumulator is touched, so that
-        // suppressed motion is not banked and then handed to the first event
-        // after the mode comes back.
-        if !reportsMouse && terminal.isDisplayBufferAlternate && !terminal.alternateScrollMode {
-            scrollAccumulator = 0
-            return
-        }
+        // SGR wheel only when the app actually requested mouse tracking.
+        // Treating "alt screen" as mouse reporting stole scrollback from a
+        // shell (leftover Grok 1049 / DECSET) and sent SGR into zsh/less
+        // that ignore it. ShuttleTerm restores mouseMode for Grok before
+        // this runs. Alt screen without mouse uses cursor keys (less/vim).
+        let reportsMouse = allowMouseReporting && !shiftBypassesMouseReporting(for: event)
+            && terminal.mouseMode != .off
+            && terminal.isDisplayBufferAlternate
 
         // Translate the wheel/trackpad delta into a whole number of terminal
         // lines while preserving a 1:1 feel. Precise (trackpad) deltas are pixel
@@ -3222,9 +3248,9 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         // in line units. This replaces the old step-function velocity that
         // jumped a full page on fast flicks — the cause of the visible line
         // "skipping" during fast scrolls. `scrollSensitivity` scales the delta.
-        let scaledDelta = event.scrollingDeltaY * scrollSensitivity
+        let scaledDelta = verticalDelta * scrollSensitivity
         let lines: Int
-        if event.hasPreciseScrollingDeltas {
+        if precise {
             scrollAccumulator += scaledDelta
             lines = Int(scrollAccumulator / cellHeight)
             scrollAccumulator -= CGFloat(lines) * cellHeight
@@ -3233,7 +3259,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
             // A non-precise wheel notch must always move at least one line, even
             // when a low sensitivity would otherwise round it away to zero.
             let rounded = Int(scaledDelta.rounded())
-            lines = rounded != 0 ? rounded : (event.scrollingDeltaY > 0 ? 1 : -1)
+            lines = rounded != 0 ? rounded : (verticalDelta > 0 ? 1 : -1)
         }
         if lines == 0 {
             return

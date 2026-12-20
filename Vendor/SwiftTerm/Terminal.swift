@@ -732,6 +732,21 @@ open class Terminal {
         }
     }
 
+    /// Re-enable SGR mouse tracking locally without writing to the PTY.
+    /// Feeding CSI into the parser while a TUI is streaming can desync it
+    /// and leave empty cells showing leftover text. Grok and similar apps
+    /// sometimes sit on the alt screen with `mouseMode` off after a local
+    /// DECRST; clicks and wheel should still reach the app.
+    public func restoreSgrMouseTrackingIfNeeded() {
+        guard isCurrentBufferAlternate else { return }
+        // Local Grok often keeps tracking on but resets 1006, so the wheel
+        // is encoded as X10 and Grok ignores it. SSH usually keeps SGR.
+        if mouseMode == .off {
+            mouseMode = .anyEvent
+        }
+        mouseProtocol = .sgr
+    }
+
     /// Whether the running application has requested shift capture via XTSHIFTESCAPE (`CSI > 1 s`).
     /// When `true`, shift+click is forwarded to the app instead of triggering local text selection.
     public private(set) var mouseShiftCapture: Bool = false
@@ -913,13 +928,14 @@ open class Terminal {
             return
         }
         semanticNoteAlternateScreenSwitch()
-        altBuffer.x = normalBuffer.x
-        altBuffer.y = normalBuffer.y
-        
-        // Since the alt buffer is always cleared when the normal buffer is
-        // activated, we want to fill it when switching to it.
-        
+        // xterm 1049 clears the alt screen, then homes the cursor. A resize
+        // of an unused alt buffer can leave rows in place; fillViewportRows
+        // is a no-op when lines already exist, so the login-shell glyphs
+        // that were painted before 1049 stayed in empty TUI cells.
+        altBuffer.clear()
         altBuffer.fillViewportRows(attribute: fillAttr)
+        altBuffer.x = 0
+        altBuffer.y = 0
         buffer = altBuffer
         clearKittyImages(in: altBuffer, isAlternateBuffer: true)
     }

@@ -171,75 +171,67 @@
 }
 
 - (void) buildMenu:(NSArray*)data addToMenu:(NSMenu *)m {
-    NSMutableDictionary* menus = [[NSMutableDictionary alloc] init];
-    NSMutableDictionary* leafs = [[NSMutableDictionary alloc] init];
-
+    NSInteger pos = 0;
     for (NSDictionary* item in data) {
         if (item[@"cmd"] && item[@"name"]) {
-            [leafs setObject:item forKey:item[@"name"]];
-        } else {
-            for (NSString* key in item) {
-                [menus setObject:item[key] forKey:key];
+            [self insertHost:item intoMenu:m atIndex:&pos];
+            continue;
+        }
+        for (NSString* key in item) {
+            id nested = item[key];
+            if (![nested isKindOfClass:[NSArray class]]) {
+                continue;
             }
+            NSMenu* subMenu = [[NSMenu alloc] init];
+            NSMenuItem* menuItem = [[NSMenuItem alloc] init];
+            [self separatorSortRemoval:key];
+            [menuItem setTitle:menuName];
+            [menuItem setSubmenu:subMenu];
+            [m insertItem:menuItem atIndex:pos++];
+            if (addSeparator) {
+                [m insertItem:[NSMenuItem separatorItem] atIndex:pos++];
+            }
+            [self buildMenu:nested addToMenu:subMenu];
         }
     }
+}
 
-    NSArray* menuKeys = [[menus allKeys] sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-    NSArray* leafKeys = [[leafs allKeys] sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+- (void) insertHost:(NSDictionary *)cfg intoMenu:(NSMenu *)m atIndex:(NSInteger *)pos {
+    NSMenuItem* menuItem = [[NSMenuItem alloc] init];
 
-    NSInteger pos = 0;
+    NSString *menuCmd = cfg[@"cmd"];
+    NSString *termTheme = cfg[@"theme"];
+    NSString *termTitle = cfg[@"title"];
+    [self separatorSortRemoval:cfg[@"name"]];
 
-    for (NSString* key in menuKeys) {
-        NSMenu* subMenu = [[NSMenu alloc] init];
-        NSMenuItem* menuItem = [[NSMenuItem alloc] init];
-        [self separatorSortRemoval:key];
-        [menuItem setTitle:menuName];
-        [menuItem setSubmenu:subMenu];
-        [m insertItem:menuItem atIndex:pos++];
-        if (addSeparator) {
-            [m insertItem:[NSMenuItem separatorItem] atIndex:pos++];
-        }
-        [self buildMenu:menus[key] addToMenu:subMenu];
+    NSMutableDictionary *menuRepObj = [NSMutableDictionary dictionary];
+    if (menuCmd) { menuRepObj[@"cmd"] = menuCmd; }
+    if (termTheme) { menuRepObj[@"theme"] = termTheme; }
+    if (termTitle) { menuRepObj[@"title"] = termTitle; }
+    if (menuName) { menuRepObj[@"name"] = menuName; }
+    if ([cfg[@"after"] isKindOfClass:[NSString class]]) {
+        menuRepObj[@"after"] = cfg[@"after"];
+    }
+    if ([cfg[@"font"] isKindOfClass:[NSString class]]) {
+        menuRepObj[@"font"] = cfg[@"font"];
+    }
+    BOOL startup = [cfg[@"startup"] boolValue];
+    menuRepObj[@"startup"] = @(startup);
+    if (cfg[@"reconnect"] != nil) {
+        menuRepObj[@"reconnect"] = cfg[@"reconnect"];
     }
 
-    for (NSString *key in leafKeys) {
-        NSDictionary* cfg = leafs[key];
-        NSMenuItem* menuItem = [[NSMenuItem alloc] init];
-
-        NSString *menuCmd = cfg[@"cmd"];
-        NSString *termTheme = cfg[@"theme"];
-        NSString *termTitle = cfg[@"title"];
-        [self separatorSortRemoval:cfg[@"name"]];
-
-        NSMutableDictionary *menuRepObj = [NSMutableDictionary dictionary];
-        if (menuCmd) { menuRepObj[@"cmd"] = menuCmd; }
-        if (termTheme) { menuRepObj[@"theme"] = termTheme; }
-        if (termTitle) { menuRepObj[@"title"] = termTitle; }
-        if (menuName) { menuRepObj[@"name"] = menuName; }
-        if ([cfg[@"after"] isKindOfClass:[NSString class]]) {
-            menuRepObj[@"after"] = cfg[@"after"];
-        }
-        if ([cfg[@"font"] isKindOfClass:[NSString class]]) {
-            menuRepObj[@"font"] = cfg[@"font"];
-        }
-        BOOL startup = [cfg[@"startup"] boolValue];
-        menuRepObj[@"startup"] = @(startup);
-        if (cfg[@"reconnect"] != nil) {
-            menuRepObj[@"reconnect"] = cfg[@"reconnect"];
-        }
-
-        [menuItem setTitle:menuName];
-        [menuItem setRepresentedObject:menuRepObj];
-        [menuItem setAction:@selector(openHost:)];
-        if (startup) {
-            [menuItem setState:NSControlStateValueOn];
-            [menuItem setToolTip:NSLocalizedString(@"Opens automatically when ShuttleTerm starts", nil)];
-            [startupHostItems addObject:menuRepObj];
-        }
-        [m insertItem:menuItem atIndex:pos++];
-        if (addSeparator) {
-            [m insertItem:[NSMenuItem separatorItem] atIndex:pos++];
-        }
+    [menuItem setTitle:menuName];
+    [menuItem setRepresentedObject:menuRepObj];
+    [menuItem setAction:@selector(openHost:)];
+    if (startup) {
+        [menuItem setState:NSControlStateValueOn];
+        [menuItem setToolTip:NSLocalizedString(@"Opens automatically when ShuttleTerm starts", nil)];
+        [startupHostItems addObject:menuRepObj];
+    }
+    [m insertItem:menuItem atIndex:(*pos)++];
+    if (addSeparator) {
+        [m insertItem:[NSMenuItem separatorItem] atIndex:(*pos)++];
     }
 }
 
@@ -324,15 +316,26 @@
     [[ShuttleAttention shared] prepare];
 }
 
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    [[ShuttleTerminalController shared] persistOpenWindowsBeforeTerminate];
+    return NSTerminateNow;
+}
+
 - (void)applicationWillTerminate:(NSNotification *)notification {
-    [[ShuttleTerminalController shared] persistOpenWindows];
+    [[ShuttleTerminalController shared] persistOpenWindowsBeforeTerminate];
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
     [[ShuttleTerminalController shared] restackWindowsOnActiveSpace];
+    [[ShuttleTerminalController shared] acknowledgeKeySessionAttention];
+}
+
+- (void)applicationWillResignActive:(NSNotification *)notification {
+    [[ShuttleTerminalController shared] noteApplicationWillResignActive];
 }
 
 - (void)applicationDidResignActive:(NSNotification *)notification {
+    [[ShuttleTerminalController shared] noteApplicationDidResignActive];
     [[ShuttleTerminalController shared] persistOpenWindows];
 }
 
